@@ -470,7 +470,7 @@ function composerPrimaryActionFactsSource() {
       const alternate = composerOwn(fiber, 'alternate');
       if (!alternate) return fiber;
       let a = fiber, b = alternate;
-      for (let depth = 0; depth < 256; depth++) {
+      for (let depth = 0; depth < 2048; depth++) {
         const parentA = composerOwn(a, 'return');
         if (!parentA) {
           const current = composerOwn(composerOwn(a, 'stateNode'), 'current');
@@ -517,22 +517,31 @@ function composerPrimaryActionFactsSource() {
         return composerFiberCache.get(fiber);
       };
       const committedFiber = (element) => {
-        const key = Object.keys(element).find((name) => name.startsWith('__reactFiber$'));
-        return currentFiber(key ? composerOwn(element, key) : null);
+        const keys = Object.getOwnPropertyNames(element);
+        const key = keys.find((name) => name.startsWith('__reactFiber$'));
+        const fiber = key && composerOwn(element, key);
+        const propsKey = key && '__reactProps$' + key.slice('__reactFiber$'.length);
+        const props = propsKey && composerOwn(element, propsKey);
+        const alternate = fiber && composerOwn(fiber, 'alternate');
+        // React stores the committed host props on the rendered button.
+        if (props && alternate && (fiber.memoizedProps === props) !== (alternate.memoizedProps === props)) {
+          return fiber.memoizedProps === props ? fiber : alternate;
+        }
+        return currentFiber(fiber);
       };
-      const isPrimaryButton = (props) => props
-        && typeof props.isLoading === 'boolean'
-        && typeof props.disabled === 'boolean'
-        && typeof props.ariaLabel === 'string'
-        && props.Icon
-        && typeof props.onClick === 'function';
+      const isPrimaryButton = (props) => props && typeof props.ariaLabel === 'string' &&
+        typeof props.onClick === 'function' && (
+          (typeof props.isLoading === 'boolean' && typeof props.disabled === 'boolean' && props.Icon) ||
+          (props.supportsMorphing === true && Object.prototype.hasOwnProperty.call(props, 'blockedReasonOpenNonce') &&
+            Object.prototype.hasOwnProperty.call(props, 'onPreviewClick'))
+        );
       const modernAction = (button, view, owner) => {
         const turn = owner?.turn;
         if (!view || !turn || typeof turn.serverInProgress !== 'boolean'
           || typeof turn.hasMessageContent !== 'boolean'
-          || typeof turn.isAeon !== 'boolean'
           || typeof owner.submitDisabled !== 'boolean'
-          || (owner.followUpAction !== 'queue' && owner.followUpAction !== 'steer')) return null;
+          || (turn.serverInProgress && (typeof turn.isAeon !== 'boolean' ||
+              (owner.followUpAction !== 'queue' && owner.followUpAction !== 'steer')))) return null;
         // 新版的发送、排队和引导共用按钮组件。停止沿用原生回调身份；
         // 恢复、语音和听写也用相似按钮，但没有文本提交专用的属性。
         const stop = button.onClick === owner.onStop;
@@ -542,7 +551,7 @@ function composerPrimaryActionFactsSource() {
           mode: stop ? 'stop' : submit ? 'submit' : 'other',
           response_in_progress: stop || turn.serverInProgress,
           queueing_enabled: !turn.isAeon && owner.followUpAction === 'queue',
-          submit_disabled: owner.submitDisabled || button.isLoading,
+          submit_disabled: Boolean(owner.submitDisabled || button.disabled || button.isLoading || button.blockedReason),
           stopping: owner.isStopping === true,
           resume_pending: owner.isResumePending === true,
           interaction_blocked: view.isInteractionBlocked === true || owner.interactionsEnabled !== true,
@@ -561,7 +570,8 @@ function composerPrimaryActionFactsSource() {
         let interactionBlocked = false;
         let stopping = false;
         let resumePending = false;
-        for (let current = committedFiber(element), depth = 0; current && depth < 64; current = currentFiber(composerOwn(current, 'return')), depth += 1) {
+        const leaf = committedFiber(element);
+        for (let current = leaf, depth = 0; current && depth < 64; current = currentFiber(composerOwn(current, 'return')), depth += 1) {
           const props = current.memoizedProps;
           if (!props || typeof props !== 'object') continue;
           if (props.turn && typeof props.turn.serverInProgress === 'boolean'
@@ -629,8 +639,8 @@ function composerPrimaryActionFactsSource() {
       const hasNativePayload = editableSurfaces.some((element) => Boolean(
         String(element.value ?? element.innerText ?? element.textContent ?? '').trim()
       )) || prismComposerAttachmentState().present === true;
-      let footer = null;
-      for (let node = composer; node; node = node.parentElement) {
+      let footer = composer.closest?.('[data-thread-scroll-footer="true"]') || null;
+      for (let node = composer; !footer && node; node = node.parentElement) {
         if ([...node.querySelectorAll('[data-composer-navigation-target]')].some(visible)) {
           footer = node;
           break;
@@ -642,10 +652,13 @@ function composerPrimaryActionFactsSource() {
         .filter((element) => !element.hasAttribute('data-composer-navigation-target'))
         .filter((element) => String(element.getAttribute('aria-haspopup') || '').toLowerCase() !== 'menu');
       const actionCandidates = [];
+      let otherAction;
       for (const element of candidates) {
         const state = actionState(element);
-        if (state) actionCandidates.push({ element, state });
+        if (state?.mode === 'other') otherAction = { ...state, element };
+        else if (state) actionCandidates.push({ element, state });
       }
+      if (!actionCandidates.length && otherAction) return { ...otherAction, usable: true, enabled: enabled(otherAction.element) };
       if (actionCandidates.length !== 1) return {
         usable: false,
         reason: 'composer_action_owner_ambiguous',
