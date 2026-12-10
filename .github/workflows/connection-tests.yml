@@ -1,0 +1,28 @@
+name: 桌面连接回归测试
+
+on:
+  pull_request:
+    paths: ["codex_cdp.js", "test/**", "package*.json", ".github/workflows/connection-tests.yml"]
+  push:
+    branches: ["main"]
+    paths: ["codex_cdp.js", "test/**", "package*.json", ".github/workflows/connection-tests.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-22.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.23.1
+          cache: npm
+      - run: npm ci
+      - run: npm test

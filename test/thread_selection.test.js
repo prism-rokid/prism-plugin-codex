@@ -203,7 +203,9 @@ test("CDP capability probe is a bounded main-page reachability check", () => {
   const source = require("node:fs").readFileSync(require.resolve("../codex_cdp.js"), "utf8");
   assert.equal(typeof probeCodexMainPage, "function");
   const probe = source.slice(source.indexOf("async function probeCodexMainPage"), source.indexOf("function singletonArtifacts"));
-  assert.match(probe, /AbortSignal\.timeout\(2000\)/);
+  assert.match(probe, /Date\.now\(\) \+ 2000/);
+  assert.match(probe, /fetchCdpJSON/);
+  assert.match(source, /signal: abort\.signal/);
   assert.match(probe, /selectCodexMainPageTarget/);
   assert.match(probe, /for \(let attempt = 0; attempt < attempts; attempt \+= 1\)/);
   assert.doesNotMatch(probe, /launchManagedTarget/);
@@ -250,9 +252,9 @@ test("普通启动的 Codex 主进程归属平台默认 profile", () => {
     command: "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT --remote-debugging-port=65213",
   };
   assert.equal(cdpTest.processUserDataDir(proc.command), "");
-  assert.equal(cdpTest.processMatchesUserDataDir(proc, defaultDir, defaultDir), true);
+  assert.equal(cdpTest.processMatchesUserDataDir(proc, defaultDir, defaultDir, { platform: "darwin" }), true);
   assert.equal(
-    cdpTest.processMatchesUserDataDir(proc, require("node:path").join(defaultDir, "custom"), defaultDir),
+    cdpTest.processMatchesUserDataDir(proc, require("node:path").join(defaultDir, "custom"), defaultDir, { platform: "darwin" }),
     false,
   );
 });
@@ -270,9 +272,9 @@ test("--user-data-dir 参数按完整路径精确匹配", () => {
       command: `/Applications/Codex.app/Contents/MacOS/Codex --remote-debugging-port=0 ${command}`,
     };
     assert.equal(cdpTest.processUserDataDir(proc.command), "/tmp/prism-custom");
-    assert.equal(cdpTest.processMatchesUserDataDir(proc, "/tmp/prism-custom", defaultDir), true);
-    assert.equal(cdpTest.processMatchesUserDataDir(proc, "/tmp/prism-custom-other", defaultDir), false);
-    assert.equal(cdpTest.processMatchesUserDataDir(proc, defaultDir, defaultDir), false);
+    assert.equal(cdpTest.processMatchesUserDataDir(proc, "/tmp/prism-custom", defaultDir, { platform: "darwin" }), true);
+    assert.equal(cdpTest.processMatchesUserDataDir(proc, "/tmp/prism-custom-other", defaultDir, { platform: "darwin" }), false);
+    assert.equal(cdpTest.processMatchesUserDataDir(proc, defaultDir, defaultDir, { platform: "darwin" }), false);
   }
 
   // macOS 默认 profile 路径包含空格，ps 输出不会给它加引号。
@@ -282,8 +284,8 @@ test("--user-data-dir 参数按完整路径精确匹配", () => {
     command: `/Applications/Codex.app/Contents/MacOS/Codex --user-data-dir=${spaced} --remote-debugging-port=0`,
   };
   assert.equal(cdpTest.processUserDataDir(spacedProc.command), spaced);
-  assert.equal(cdpTest.processMatchesUserDataDir(spacedProc, spaced, defaultDir), true);
-  assert.equal(cdpTest.processMatchesUserDataDir(spacedProc, `${spaced}-other`, defaultDir), false);
+  assert.equal(cdpTest.processMatchesUserDataDir(spacedProc, spaced, defaultDir, { platform: "darwin" }), true);
+  assert.equal(cdpTest.processMatchesUserDataDir(spacedProc, `${spaced}-other`, defaultDir, { platform: "darwin" }), false);
 });
 
 test("多个候选主进程时不猜测 CDP 端口", () => {
@@ -293,9 +295,9 @@ test("多个候选主进程时不猜测 CDP 端口", () => {
     command: "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT --remote-debugging-port=0",
   });
   const one = bare(1);
-  assert.deepEqual(cdpTest.managedCdpProcessCandidates([one], defaultDir, defaultDir), [one]);
-  assert.equal(cdpTest.uniqueManagedCdpProcess([one], defaultDir, defaultDir), one);
-  assert.equal(cdpTest.uniqueManagedCdpProcess([one, bare(2)], defaultDir, defaultDir), null);
+  assert.deepEqual(cdpTest.managedCdpProcessCandidates([one], defaultDir, defaultDir, { platform: "darwin" }), [one]);
+  assert.equal(cdpTest.uniqueManagedCdpProcess([one], defaultDir, defaultDir, { platform: "darwin" }), one);
+  assert.equal(cdpTest.uniqueManagedCdpProcess([one, bare(2)], defaultDir, defaultDir, { platform: "darwin" }), null);
   assert.equal(cdpTest.uniqueManagedCdpProcess([], defaultDir, defaultDir), null);
   assert.equal(
     cdpTest.uniqueManagedCdpProcess([{ pid: 3, command: "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT" }], defaultDir, defaultDir),
@@ -307,13 +309,14 @@ test("多个候选主进程时不猜测 CDP 端口", () => {
     pid: 4,
     command: `/Applications/ChatGPT.app/Contents/Frameworks/Helpers/Codex (Aperitif Renderer) --type=renderer --user-data-dir=${defaultDir} --remote-debugging-port=0`,
   };
-  assert.deepEqual(cdpTest.managedCdpProcessCandidates([one, renderer], defaultDir, defaultDir), [one]);
+  assert.deepEqual(cdpTest.managedCdpProcessCandidates([one, renderer], defaultDir, defaultDir, { platform: "darwin" }), [one]);
 });
 
 test("CDP listener discovery uses only a uniquely confirmed main process", () => {
   const source = require("node:fs").readFileSync(require.resolve("../codex_cdp.js"), "utf8");
   const discovery = source.slice(source.indexOf("async function managedCdpListURLs"), source.indexOf("async function isCodexRunning"));
-  assert.match(discovery, /uniqueManagedCdpProcess\(await listCodexProcesses\(\), userDataDir\)/);
+  assert.match(discovery, /managedCdpProcessCandidates\(processes, userDataDir/);
+  assert.match(discovery, /candidates\.length > 1/);
   assert.doesNotMatch(discovery, /for \(const proc of processes\)/);
 });
 

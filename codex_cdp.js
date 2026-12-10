@@ -1746,10 +1746,12 @@ function macProfileDir() {
 function windowsProfileDir(env = process.env, exists = fs.existsSync, appPath = "") {
   const appData = firstNonEmpty(env.APPDATA, env.LOCALAPPDATA);
   const root = appData ? path.join(appData, "Codex") : path.join(os.homedir(), "AppData", "Roaming", "Codex");
-  // Bind the profile to the selected installation, not stale folders left by
-  // another installation. Hub normally supplies both paths explicitly.
-  const detected = process.platform === "win32" ? defaultAppPath() : "";
-  const selected = appPath || env.PRISM_CODEX_APP_PATH || (detected && exists(detected) ? detected : "");
+  // 优先绑定明确选中的安装，不因旧目录改选，也避免重复查询 Store 包。
+  let selected = appPath || env.PRISM_CODEX_APP_PATH;
+  if (!selected && process.platform === "win32") {
+    const detected = defaultAppPath();
+    if (detected && exists(detected)) selected = detected;
+  }
   if (selected) return /[\\/]WindowsApps[\\/]/i.test(selected) ? path.join(root, "web", "Codex") : root;
   const storeProfile = path.join(root, "web", "Codex");
   return exists(storeProfile) ? storeProfile : root;
@@ -1826,6 +1828,44 @@ function selectCodexMainPageTarget(targets) {
   return Array.isArray(targets) ? targets.find(isCodexMainPageTarget) || null : null;
 }
 
+async function withinDeadline(operation, deadline, label, onTimeout = () => {}) {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw new Error(`${label}超时。`);
+  let timer;
+  try {
+    return await Promise.race([
+      Promise.resolve().then(operation),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          onTimeout();
+          reject(new Error(`${label}超时。`));
+        }, remaining);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchCdpJSON(url, deadline) {
+  const abort = new AbortController();
+  return withinDeadline(async () => {
+    const response = await fetch(url, { cache: "no-store", signal: abort.signal });
+    if (!response.ok) {
+      await response.body?.cancel?.();
+      throw new Error(`CDP 服务返回 HTTP ${response.status}。`);
+    }
+    return response.json();
+  }, deadline, "CDP 请求或正文读取", () => abort.abort());
+}
+
+function devtoolsListURLsFromFile(file) {
+  const port = fs.readFileSync(file, "utf8").trim().split(/\r?\n/)[0];
+  const ipv4 = loopbackListURL("127.0.0.1", port);
+  if (!ipv4) throw new Error("CDP 端口文件格式无效，端口必须为 1–65535 的整数。");
+  return [ipv4, loopbackListURL("::1", port)];
+}
+
 // Capability probing must not launch Codex, wait for a composer, or contend
 // with the long-lived watcher connection. It only proves the native CDP main
 // page is reachable; foreground watcher reads prove workspace readiness.
@@ -1837,31 +1877,39 @@ async function probeCodexMainPage(options = {}) {
 }
 
 async function diagnoseCodexMainPage(options = {}) {
+  const controller = new CodexDesktopController(options);
   const overrideUrl = firstNonEmpty(process.env.PRISM_CODEX_CDP_URL, options.cdpUrl);
   const overridePort = firstNonEmpty(process.env.PRISM_CODEX_CDP_PORT, options.cdpPort ? String(options.cdpPort) : "");
   let listURLs = [];
   if (overrideUrl) {
     listURLs = [overrideUrl.endsWith("/json/list") ? overrideUrl : `${overrideUrl.replace(/\/$/, "")}/json/list`];
   } else if (overridePort) {
-    listURLs = [`http://127.0.0.1:${overridePort}/json/list`];
+    listURLs = [loopbackListURL("127.0.0.1", overridePort), loopbackListURL("::1", overridePort)].filter(Boolean);
+    if (!listURLs.length) options.onDiagnostic?.("PRISM_CODEX_CDP_PORT 必须为 1–65535 的整数。");
   } else {
-    const userDataDir = firstNonEmpty(options.userDataDir, process.env.PRISM_CODEX_USER_DATA_DIR, defaultProfileDir());
+    const userDataDir = firstNonEmpty(options.userDataDir, process.env.PRISM_CODEX_USER_DATA_DIR) || defaultProfileDir();
     const devtoolsFile = firstNonEmpty(
       process.env.PRISM_CODEX_DEVTOOLS_FILE,
       options.devtoolsFile,
-      userDataDir === defaultProfileDir() ? defaultDevtoolsFile() : path.join(userDataDir, "DevToolsActivePort"),
+      path.join(userDataDir, "DevToolsActivePort"),
     );
     if (devtoolsFile && fs.existsSync(devtoolsFile)) {
       try {
-        const lines = fs.readFileSync(devtoolsFile, "utf8").trim().split("\n");
-        const port = firstNonEmpty(lines[0]);
-        if (port) listURLs.push(`http://127.0.0.1:${port}/json/list`);
+        listURLs.push(...devtoolsListURLsFromFile(devtoolsFile));
       } catch {
         // Newer Codex builds can omit the port file. Fall through to the
         // managed main process's loopback listener.
       }
     }
-    listURLs.push(...await managedCdpListURLs(userDataDir));
+    try {
+      const discovered = await controller.discoverCdpURLs(userDataDir);
+      // Windows 必须把端口与目标 PID 绑定，旧文件不能指向其他实例。
+      if (process.platform === "win32") listURLs = listURLs.filter((url) => discovered.includes(url));
+      listURLs.push(...discovered);
+    } catch (error) {
+      options.onDiagnostic?.(`Codex 连接发现失败：${error.message}`);
+      if (process.platform === "win32") return { page: false, reachable: false };
+    }
   }
   listURLs = [...new Set(listURLs)];
   let reachable = false;
@@ -1871,16 +1919,12 @@ async function diagnoseCodexMainPage(options = {}) {
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     for (const listURL of listURLs) {
       try {
-        const requestOptions = { cache: "no-store", signal: AbortSignal.timeout(2000) };
-        const response = await fetch(listURL, requestOptions);
-        if (!response.ok) continue;
-        const targets = await response.json();
+        const deadline = Date.now() + 2000;
+        const targets = await fetchCdpJSON(listURL, deadline);
         if (selectCodexMainPageTarget(targets)) return { page: true, reachable: true };
         if (reachable || !Array.isArray(targets)) continue;
         // 空列表也可能来自普通 HTTP 服务，检查 CDP 版本响应再确认可达。
-        const version = await fetch(new URL("version", listURL).href, requestOptions);
-        if (!version.ok) continue;
-        const protocol = await version.json();
+        const protocol = await fetchCdpJSON(new URL("version", listURL).href, deadline);
         reachable = typeof protocol?.Browser === "string" &&
           /^\d+\.\d+$/.test(protocol["Protocol-Version"] || "") &&
           /^wss?:\/\//i.test(protocol.webSocketDebuggerUrl || "");
@@ -1916,16 +1960,23 @@ async function commandOutput(command, args = [], opts = {}) {
       windowsHide: true,
     });
     return firstNonEmpty(result.stdout);
-  } catch {
+  } catch (error) {
+    if (opts.strict) {
+      throw new Error(`系统查询失败：${command}（${error.code || (error.killed ? "超时" : "执行失败")}）。请检查进程访问权限和系统命令可用性。`);
+    }
     return "";
   }
 }
 
-async function listCodexProcesses() {
-  if (process.platform === "darwin" || process.platform === "linux") {
-    const output = await commandOutput("/bin/sh", ["-lc", "ps ax -o pid=,command= | rg -i 'Codex(\\.app| )|ChatGPT\\.app|/Codex$|/Contents/MacOS/Codex|/Contents/MacOS/ChatGPT' || true"], {
-      timeout: 5000,
+async function listCodexProcesses(options = {}) {
+  const platform = options.platform || process.platform;
+  const execute = options.execute || commandOutput;
+  if (platform === "darwin" || platform === "linux") {
+    // 直接读取快照，避免把包含 Codex 字样的查询 shell 自身识别成应用。
+    const output = await execute("/bin/ps", ["ax", "-o", "pid=,command="], {
+      timeout: options.timeoutMs || 5000,
       maxBuffer: 2 * 1024 * 1024,
+      strict: true,
     });
     return String(output || "")
       .split("\n")
@@ -1935,31 +1986,37 @@ async function listCodexProcesses() {
         const match = line.match(/^(\d+)\s+(.*)$/);
         return match ? { pid: Number(match[1]), command: match[2] } : null;
       })
-      .filter(Boolean);
+      .filter((proc) => {
+        if (!proc || /(?:^|\s)--type(?:=|\s)/.test(proc.command)) return false;
+        if (proc.command.includes("ps ax -o pid=,command=") || /^rg\s/i.test(proc.command)) return false;
+        return /(?:^|\/)Contents\/MacOS\/(?:Codex|ChatGPT)(?:$|\s+--)/i.test(proc.command) ||
+          /^(?:\S*\/)?(?:Codex|ChatGPT)(?:$|\s+--)/i.test(proc.command);
+      });
   }
-  if (process.platform === "win32") {
+  if (platform === "win32") {
     // Microsoft Store 版本的 Codex 主进程名称通常是 ChatGPT.exe，不能只查 Codex.exe。
     const processFilter = "Name='Codex.exe' OR Name='ChatGPT.exe'";
-    const modern = await commandOutput("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `Get-CimInstance Win32_Process -Filter \"${processFilter}\" | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress`], {
-      timeout: 8000,
-      maxBuffer: 2 * 1024 * 1024,
-    });
-    if (modern) {
+    const errors = [];
+    // 不依赖 Win11 可选的 WMIC；CIM 不可用时使用 Windows PowerShell 的 WMI。
+    for (const query of ["Get-CimInstance", "Get-WmiObject"]) {
       try {
-        const parsed = JSON.parse(modern);
-        return (Array.isArray(parsed) ? parsed : [parsed]).map((row) => ({ pid: Number(row.ProcessId), command: firstNonEmpty(row.CommandLine) })).filter((row) => row.pid);
-      } catch {}
+        const script = `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); $ErrorActionPreference='Stop'; $rows=@(${query} Win32_Process -Filter \"${processFilter}\" -ErrorAction Stop | Select-Object ProcessId,Name,CommandLine,ExecutablePath); ConvertTo-Json -InputObject $rows -Compress`;
+        const output = await execute("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+          timeout: options.timeoutMs || 5000, maxBuffer: 2 * 1024 * 1024, strict: true,
+        });
+        const parsed = JSON.parse(String(output).trim().replace(/^\uFEFF/, ""));
+        if (parsed === null || typeof parsed !== "object") throw new Error("Windows 进程快照无效");
+        const rows = (Array.isArray(parsed) ? parsed : [parsed]).map((row) => ({
+          pid: Number(row.ProcessId), name: firstNonEmpty(row.Name),
+          command: firstNonEmpty(row.CommandLine), executable: firstNonEmpty(row.ExecutablePath),
+        })).filter((row) => Number.isInteger(row.pid) && row.pid > 0);
+        if (rows.some((row) => !row.command)) throw new Error("Windows 进程命令行不可读，请让 Hub 与 Codex 使用同一用户和权限级别运行");
+        return rows;
+      } catch (error) {
+        errors.push(error.message);
+      }
     }
-    const output = await commandOutput("cmd.exe", ["/c", `wmic process where \"${processFilter}\" get ProcessId,CommandLine /format:list`], {
-      timeout: 8000,
-      maxBuffer: 2 * 1024 * 1024,
-    });
-    const blocks = String(output || "").split(/\n\s*\n/).map((part) => part.trim()).filter(Boolean);
-    return blocks.map((block) => {
-      const command = firstNonEmpty((block.match(/^CommandLine=(.*)$/m) || [])[1]);
-      const pid = Number(firstNonEmpty((block.match(/^ProcessId=(.*)$/m) || [])[1]));
-      return pid ? { pid, command } : null;
-    }).filter(Boolean);
+    throw new Error(`无法确认 Windows Codex 进程，不能按“未运行”处理：${errors.join("；")}`);
   }
   return [];
 }
@@ -1968,18 +2025,53 @@ async function listCodexProcesses() {
 // --flag=value 与 --flag value。路径可能包含空格，所以值一直取到下一个
 // -- 开关或行尾，不能按第一个空格截断。
 function processUserDataDir(command = "") {
-  const match = String(command || "").match(/(?:^|\s)--user-data-dir(?:=|\s+)(?:"([^"]*)"|'([^']*)'|(.+?))(?=\s+--|\s*$)/);
+  const text = String(command || "");
+  const quotedFlag = text.match(/(?:^|\s)"--user-data-dir=([^"]*)"(?=\s|$)/);
+  if (quotedFlag) return quotedFlag[1];
+  const match = text.match(/(?:^|\s)--user-data-dir(?:=|\s+)(?:"([^"]*)"|'([^']*)'|(.+?))(?=\s+--|\s*$)/);
   return firstNonEmpty(match && match[1], match && match[2], match && match[3]);
 }
 
-function processMatchesUserDataDir(proc, userDataDir = "", defaultDir = defaultProfileDir()) {
+function normalizedProfilePath(value, platform = process.platform) {
+  let text = String(value || "").trim();
+  if (platform !== "win32") return path.resolve(text);
+  text = text.replace(/\//g, "\\");
+  if (/^\\\\\?\\UNC\\/i.test(text)) text = "\\\\" + text.slice(8);
+  else if (text.startsWith("\\\\?\\")) text = text.slice(4);
+  return path.win32.resolve(text).replace(/\\+$/, "").toLowerCase();
+}
+
+function windowsProcessExecutable(proc) {
+  if (proc?.executable) return proc.executable;
+  const match = String(proc?.command || "").match(/^\s*(?:"([^"]+\.exe)"|(.+?\.exe))(?=\s|$)/i);
+  return firstNonEmpty(match?.[1], match?.[2]);
+}
+
+function windowsCodexProcess(proc, env = process.env) {
+  const executable = windowsProcessExecutable(proc);
+  if (!executable) return false;
+  if (path.win32.basename(executable).toLowerCase() === "codex.exe") return true;
+  if (path.win32.basename(executable).toLowerCase() !== "chatgpt.exe") return false;
+  // Store Codex 与普通 ChatGPT 共用进程名，必须验证包身份或明确的应用配置。
+  return /[\\/]WindowsApps[\\/]OpenAI\.Codex(?:_|[\\/])/i.test(executable) ||
+    Boolean(env.PRISM_CODEX_APP_PATH && normalizedProfilePath(executable, "win32") === normalizedProfilePath(env.PRISM_CODEX_APP_PATH, "win32"));
+}
+
+function processMatchesUserDataDir(proc, userDataDir = "", defaultDir = defaultProfileDir(), options = {}) {
+  const platform = options.platform || process.platform;
+  const env = options.env || process.env;
+  if (platform === "win32" && !windowsCodexProcess(proc, env)) return false;
   const normalized = firstNonEmpty(userDataDir);
   if (!normalized) {
     return true;
   }
   const explicit = processUserDataDir(proc && proc.command);
   if (explicit) {
-    return path.resolve(explicit) === path.resolve(normalized);
+    return normalizedProfilePath(explicit, platform) === normalizedProfilePath(normalized, platform);
+  }
+  if (platform === "win32") {
+    const ownDefault = windowsProfileDir(env, () => false, windowsProcessExecutable(proc));
+    return normalizedProfilePath(normalized, platform) === normalizedProfilePath(ownDefault, platform);
   }
   // 没有 --user-data-dir 的 Codex/ChatGPT 主进程使用平台默认 profile；
   // 普通启动（不经过 Prism 托管）就属于这种情况。
@@ -2011,49 +2103,88 @@ function windowsListeningPortsFromJSON(output = "") {
     .map((value) => String(value)))];
 }
 
-function managedCdpProcessCandidates(processes, userDataDir = "", defaultDir = defaultProfileDir()) {
+function loopbackListURL(address, port) {
+  const value = String(port ?? "");
+  if (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 65535) return "";
+  const host = address === "::1" ? "[::1]" : ["127.0.0.1", "::ffff:127.0.0.1"].includes(address) ? "127.0.0.1" : "";
+  return host ? `http://${host}:${Number(value)}/json/list` : "";
+}
+
+function windowsListeningURLsFromJSON(output = "") {
+  const parsed = JSON.parse(String(output || "[]").trim().replace(/^\uFEFF/, ""));
+  const rows = Array.isArray(parsed) ? parsed : parsed ? [parsed] : [];
+  return [...new Set(rows.map((row) => loopbackListURL(row.LocalAddress, row.LocalPort)).filter(Boolean))];
+}
+
+function netstatListeningURLs(output, pid) {
+  const urls = [];
+  for (const line of String(output || "").split(/\r?\n/)) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length !== 5 || parts[0].toUpperCase() !== "TCP" || Number(parts[4]) !== Number(pid) || !/:0$/.test(parts[2])) continue;
+    const match = parts[1].match(/^(?:\[([^\]]+)\]|([^:]+)):(\d+)$/);
+    if (match) urls.push(loopbackListURL(match[1] || match[2], match[3]));
+  }
+  return [...new Set(urls.filter(Boolean))];
+}
+
+function managedCdpProcessCandidates(processes, userDataDir = "", defaultDir = defaultProfileDir(), options = {}) {
   return (Array.isArray(processes) ? processes : []).filter((proc) => {
     const command = String(proc && proc.command || "");
     // Chromium 的 renderer/GPU/utility 子进程会继承 --user-data-dir 和
     // --remote-debugging-port；只有不带 --type= 的浏览器主进程拥有 CDP。
     if (/(?:^|\s)--type(?:=|\s)/.test(command)) return false;
-    return processMatchesUserDataDir(proc, userDataDir, defaultDir) &&
+    return processMatchesUserDataDir(proc, userDataDir, defaultDir, options) &&
       /--remote-debugging-port(?:=|\s)/.test(command);
   });
 }
 
-function uniqueManagedCdpProcess(processes, userDataDir = "", defaultDir = defaultProfileDir()) {
-  const candidates = managedCdpProcessCandidates(processes, userDataDir, defaultDir);
+function uniqueManagedCdpProcess(processes, userDataDir = "", defaultDir = defaultProfileDir(), options = {}) {
+  const candidates = managedCdpProcessCandidates(processes, userDataDir, defaultDir, options);
   // 只有唯一确认 profile 归属的主进程才可作为发现来源；多个候选说明无法
   // 判断哪个实例拥有目标 profile，不能猜测端口。
   return candidates.length === 1 ? candidates[0] : null;
 }
 
-async function managedCdpListURLs(userDataDir = "") {
-  const proc = uniqueManagedCdpProcess(await listCodexProcesses(), userDataDir);
+async function managedCdpListURLs(userDataDir = "", options = {}) {
+  const processes = await (options.listProcesses || listCodexProcesses)(options);
+  if ((options.platform || process.platform) === "win32" && processes.some((proc) => !proc.command && (windowsCodexProcess(proc, options.env || process.env) || /^(codex|chatgpt)\.exe$/i.test(proc.name || "")))) {
+    throw new Error("Windows 未提供 Codex/ChatGPT 的进程命令行，无法确认调试参数和数据目录。请让 Hub 与 Codex 使用同一用户、同一权限级别运行。");
+  }
+  const candidates = managedCdpProcessCandidates(processes, userDataDir, options.defaultDir || ((options.platform || process.platform) === "win32" ? "" : defaultProfileDir()), options);
+  if (candidates.length > 1) throw new Error(`目标数据目录对应 ${candidates.length} 个 CDP 主进程，请关闭多余实例后重试。`);
+  const proc = candidates[0];
   if (!proc) return [];
-  let ports = [];
-  if (process.platform === "win32") {
+  const execute = options.execute || commandOutput;
+  if ((options.platform || process.platform) === "win32") {
     // Windows 下 Chromium 可能不生成 DevToolsActivePort，改从进程的
     // loopback 监听端口发现 CDP，和 Hub 的健康检查保持一致。
-    const command = `Get-NetTCPConnection -State Listen -OwningProcess ${Number(proc.pid)} -ErrorAction Stop | Where-Object { $_.LocalAddress -in @('127.0.0.1','::1','::ffff:127.0.0.1') } | Select-Object -ExpandProperty LocalPort -Unique | ConvertTo-Json -Compress`;
-    ports = windowsListeningPortsFromJSON(await commandOutput("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], {
-      timeout: 5000,
-      maxBuffer: 1024 * 1024,
-    }));
+    const command = `$ErrorActionPreference='Stop'; $rows=@(Get-NetTCPConnection -State Listen -OwningProcess ${Number(proc.pid)} -ErrorAction SilentlyContinue); $queryError=$Error[0]; if($queryError -and $queryError.CategoryInfo.Category -ne 'ObjectNotFound'){throw $queryError}; ConvertTo-Json -InputObject @($rows | Select-Object LocalAddress,LocalPort) -Compress`;
+    try {
+      return windowsListeningURLsFromJSON(await execute("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], { timeout: options.timeoutMs || 4000, strict: true }));
+    } catch (error) {
+      // NetTCPIP 模块不可用时仍可按 PID 从系统 netstat 发现，不扫描任意端口。
+      options.onDiagnostic?.(`Windows 端口查询切换至 netstat：${error.message}`);
+      return netstatListeningURLs(await execute("netstat.exe", ["-ano"], { timeout: options.timeoutMs || 4000, strict: true }), proc.pid);
+    }
   } else if (process.platform === "darwin" || process.platform === "linux") {
     const output = await commandOutput("lsof", ["-nP", "-a", "-p", String(proc.pid), "-iTCP", "-sTCP:LISTEN"], {
       timeout: 4000,
       maxBuffer: 1024 * 1024,
     });
-    ports = loopbackListeningPorts(output);
+    const urls = [];
+    for (const line of String(output).split("\n")) {
+      const match = line.match(/\bTCP\s+(?:\[([^\]]+)\]|(127\.0\.0\.1|localhost)):(\d+)\s+\(LISTEN\)/i);
+      if (match) urls.push(loopbackListURL(match[1] || (match[2] === "localhost" ? "127.0.0.1" : match[2]), match[3]));
+    }
+    return [...new Set(urls.filter(Boolean))];
   }
-  return [...new Set(ports.map((port) => `http://127.0.0.1:${port}/json/list`))];
+  return [];
 }
 
 async function isCodexRunning(userDataDir = "") {
   const processes = await listCodexProcesses();
-  return processes.some((proc) => processMatchesUserDataDir(proc, userDataDir));
+  const defaultDir = process.platform === "win32" ? "" : defaultProfileDir();
+  return processes.some((proc) => processMatchesUserDataDir(proc, userDataDir, defaultDir));
 }
 
 function cleanupStaleProfileArtifacts(userDataDir = "") {
@@ -2145,9 +2276,40 @@ async function waitForCodexStopped(timeoutMs = 15000, userDataDir = "") {
   return false;
 }
 
+function quoteWindowsArgument(value) {
+  const text = String(value);
+  if (text && !/[\s"]/.test(text)) return text;
+  return '"' + text.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1') + '"';
+}
+
+function windowsStoreLaunchScript(appPath, args) {
+  const normalized = String(appPath).replace(/\//g, "\\");
+  const match = normalized.match(/[\\]WindowsApps[\\]([^\\_]+)(?:_|\\)/i);
+  if (!match) throw new Error("无法从应用路径识别 Windows Store 包身份。");
+  const quote = (value) => "'" + String(value).replace(/'/g, "''") + "'";
+  return [
+    "$ErrorActionPreference='Stop'",
+    "$pkg=Get-AppxPackage -Name " + quote(match[1]) + " -ErrorAction Stop",
+    "if(-not $pkg){throw '未找到 Windows Store 应用包'}",
+    "$apps=@(($pkg | Get-AppxPackageManifest).Package.Applications.Application)",
+    "$appId=($apps | Where-Object {$_.Id -eq 'App'} | Select-Object -First 1).Id",
+    "if(-not $appId){$appId=($apps | Select-Object -First 1).Id}",
+    "if(-not $appId){throw '未找到 Windows Store 应用标识'}",
+    "Invoke-CommandInDesktopPackage -PackageFamilyName $pkg.PackageFamilyName -AppId $appId -Command " + quote(normalized) + " -Args " + quote(args.map(quoteWindowsArgument).join(" ")) + " | Out-Null",
+  ].join("; ");
+}
+
 function spawnManagedCodex(appPath, args, userDataDir = "") {
   const env = { ...process.env, HOME: os.homedir() };
   const cwd = path.parse(os.homedir()).root || "/";
+  if (process.platform === "win32" && /[\\/]WindowsApps[\\/]/i.test(appPath)) {
+    return {
+      child: spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", windowsStoreLaunchScript(appPath, args)], {
+        stdio: "ignore", windowsHide: true, cwd, env,
+      }),
+      launcherExitsAfterStart: true,
+    };
+  }
   if (process.platform === "darwin") {
     const bundlePath = macAppBundlePath(appPath);
     if (bundlePath) {
@@ -2184,6 +2346,22 @@ class CodexDesktopController extends CdpPageClient {
     this.managedDevtoolsFile = "";
     this.managedAppPath = "";
     this.managedLauncherExitsAfterStart = false;
+    this.connectionDiagnostics = [];
+  }
+
+  recordConnectionDiagnostic(message) {
+    if (!this.connectionDiagnostics.includes(message)) {
+      this.connectionDiagnostics = [...this.connectionDiagnostics.slice(-7), message];
+      if (this.options.onDiagnostic) this.options.onDiagnostic(message);
+      else console.error(`[codex] 连接诊断：${message}`);
+    }
+  }
+
+  async discoverCdpURLs(userDataDir, deadline = Date.now() + DEFAULT_CONNECT_TIMEOUT_MS) {
+    return withinDeadline(() => managedCdpListURLs(userDataDir, {
+      timeoutMs: Math.max(1, Math.min(4000, deadline - Date.now())),
+      onDiagnostic: (message) => this.recordConnectionDiagnostic(message),
+    }), deadline, "Codex 进程与端口发现");
   }
 
   async ensureReady() {
@@ -2238,44 +2416,45 @@ class CodexDesktopController extends CdpPageClient {
     })()`);
   }
 
-  async resolvePageTarget() {
-    const targetUserDataDir = firstNonEmpty(this.options.userDataDir, process.env.PRISM_CODEX_USER_DATA_DIR, defaultProfileDir());
+  async resolvePageTarget({ deadline = Date.now() + (this.options.connectTimeoutMs || DEFAULT_CONNECT_TIMEOUT_MS), attachOnly = false } = {}) {
+    const targetUserDataDir = firstNonEmpty(this.options.userDataDir, process.env.PRISM_CODEX_USER_DATA_DIR) || defaultProfileDir();
     const overrideUrl = firstNonEmpty(process.env.PRISM_CODEX_CDP_URL, this.options.cdpUrl);
     if (overrideUrl) {
       const listUrl = overrideUrl.endsWith("/json/list") ? overrideUrl : overrideUrl.replace(/\/$/, "") + "/json/list";
-      return this.fetchPageTarget(listUrl);
+      try { return await this.fetchPageTarget(listUrl, deadline); }
+      catch (error) { throw new Error(`指定的 PRISM_CODEX_CDP_URL 无法连接：${error.message} 请检查或清除固定地址后使用托管发现。`); }
     }
     const overridePort = firstNonEmpty(process.env.PRISM_CODEX_CDP_PORT, this.options.cdpPort ? String(this.options.cdpPort) : "");
     if (overridePort) {
-      return this.fetchPageTarget(`http://127.0.0.1:${overridePort}/json/list`);
+      const url = loopbackListURL("127.0.0.1", overridePort);
+      if (!url) throw new Error("PRISM_CODEX_CDP_PORT 必须为 1–65535 的整数。");
+      return this.fetchPageTargetURLs([url, loopbackListURL("::1", overridePort)], deadline);
     }
     const devtoolsFile = firstNonEmpty(process.env.PRISM_CODEX_DEVTOOLS_FILE, this.options.devtoolsFile);
-    if (devtoolsFile && fs.existsSync(devtoolsFile)) {
-      return this.fetchPageTarget(await this.devtoolsListUrlFromFile(devtoolsFile));
-    }
-    const defaultPortFile = targetUserDataDir === defaultProfileDir() ? defaultDevtoolsFile() : path.join(targetUserDataDir, "DevToolsActivePort");
-    if (fs.existsSync(defaultPortFile)) {
+    const defaultPortFile = path.join(targetUserDataDir, "DevToolsActivePort");
+    let fileURLs = [];
+    for (const file of [...new Set([devtoolsFile, defaultPortFile].filter(Boolean))]) {
+      if (!fs.existsSync(file)) continue;
       try {
-        return await this.fetchPageTarget(await this.devtoolsListUrlFromFile(defaultPortFile));
-      } catch {
-        // Electron can leave DevToolsActivePort behind after ChatGPT/Codex exits.
-        // Treat the default file as a cache, not as authoritative CDP state.
-        try { fs.unlinkSync(defaultPortFile); } catch {}
+        fileURLs.push(...devtoolsListURLsFromFile(file));
+      } catch (error) {
+        this.recordConnectionDiagnostic(error.message);
       }
     }
-    for (const listURL of await managedCdpListURLs(targetUserDataDir)) {
-      try {
-        return await this.fetchPageTarget(listURL);
-      } catch {
-        // Keep the CDP-only contract: an open loopback listener is accepted
-        // only when it exposes the actual Codex workspace target.
-      }
+    const discovered = await this.discoverCdpURLs(targetUserDataDir, deadline);
+    if (process.platform === "win32") {
+      if (fileURLs.some((url) => !discovered.includes(url))) this.recordConnectionDiagnostic("端口文件与目标进程监听地址不一致，已忽略未确认的地址；未删除端口文件。");
+      fileURLs = fileURLs.filter((url) => discovered.includes(url));
+    }
+    const urls = [...new Set([...discovered, ...fileURLs])];
+    if (urls.length) {
+      return this.fetchPageTargetURLs(urls, deadline);
     }
     // A watcher is an observer. It must never turn an explicit user close into
     // a new Desktop process. Dashboard owns the only explicit managed launch
     // action and starts the app before the plugin reconnects over CDP.
-    const allowManagedLaunch = this.options.allowManagedLaunch === true;
-    const running = await isCodexRunning(targetUserDataDir);
+    const allowManagedLaunch = !attachOnly && this.options.allowManagedLaunch === true;
+    const running = await withinDeadline(() => isCodexRunning(targetUserDataDir), deadline, "Codex 运行状态查询");
     if (running) {
       const allowManagedRelaunch = allowManagedLaunch && this.options.allowManagedRelaunch === true;
       if (allowManagedRelaunch) {
@@ -2297,21 +2476,29 @@ class CodexDesktopController extends CdpPageClient {
   }
 
   async devtoolsListUrlFromFile(file) {
-    const lines = fs.readFileSync(file, "utf8").trim().split("\n");
-    const port = firstNonEmpty(lines[0]);
-    if (!port) {
-      throw new Error(`invalid DevToolsActivePort file: ${file}`);
-    }
-    return `http://127.0.0.1:${port}/json/list`;
+    return devtoolsListURLsFromFile(file)[0];
   }
 
-  async fetchPageTarget(listUrl) {
-    const deadline = Date.now() + (this.options.connectTimeoutMs || DEFAULT_CONNECT_TIMEOUT_MS);
+  async fetchPageTargetURLs(urls, deadline) {
+    let lastError;
+    while (Date.now() < deadline) {
+      // 同一轮并行探测已确认的地址，避免一个无响应端口耗尽其他候选的预算。
+      try {
+        const page = await Promise.any(urls.map((url) => this.fetchPageTarget(url, Math.min(deadline, Date.now() + 2000), false)));
+        return page;
+      } catch (error) {
+        lastError = error.errors?.[0] || error;
+      }
+      await sleep(Math.max(0, Math.min(300, deadline - Date.now())));
+    }
+    throw new Error(`Codex CDP 工作区连接失败：${lastError?.message || "连接超时"}。请确认应用仍在运行；如使用固定端口，请清除旧配置后重试。`);
+  }
+
+  async fetchPageTarget(listUrl, deadline = Date.now() + (this.options.connectTimeoutMs || DEFAULT_CONNECT_TIMEOUT_MS), retry = true) {
     let lastError = null;
     while (Date.now() < deadline) {
       try {
-        const response = await fetch(listUrl, { cache: "no-store" });
-        const targets = await response.json();
+        const targets = await fetchCdpJSON(listUrl, deadline);
         const page = selectCodexMainPageTarget(targets);
         if (page) {
           return page;
@@ -2319,17 +2506,19 @@ class CodexDesktopController extends CdpPageClient {
       } catch (err) {
         lastError = err;
       }
-      await sleep(300);
+      if (!retry) break;
+      await sleep(Math.max(0, Math.min(300, deadline - Date.now())));
     }
-    throw lastError || new Error(`Codex CDP page target not found from ${listUrl}`);
+    throw lastError || new Error("CDP 服务尚未发布 Codex 主工作区页面。");
   }
 
   async launchManagedTarget() {
-    const userDataDir = firstNonEmpty(this.options.userDataDir, process.env.PRISM_CODEX_USER_DATA_DIR, defaultProfileDir());
+    const userDataDir = firstNonEmpty(this.options.userDataDir, process.env.PRISM_CODEX_USER_DATA_DIR) || defaultProfileDir();
     const appPath = codexAppPath();
     if (!appPath) {
       throw new Error("未找到 Codex 可执行路径，请设置 PRISM_CODEX_APP_PATH。");
     }
+    if (await isCodexRunning(userDataDir)) throw new Error("Codex 旧实例仍在运行，请先受控关闭；不能把新调试参数转交给旧实例。");
     cleanupStaleProfileArtifacts(userDataDir);
     const args = [
       `--user-data-dir=${userDataDir}`,
@@ -2343,17 +2532,15 @@ class CodexDesktopController extends CdpPageClient {
     this.managedDevtoolsFile = path.join(userDataDir, "DevToolsActivePort");
     this.managedAppPath = appPath;
     this.managedLauncherExitsAfterStart = launcherExitsAfterStart;
+    let launchError;
+    child.on("error", (error) => { launchError = error; });
     const deadline = Date.now() + (this.options.connectTimeoutMs || DEFAULT_CONNECT_TIMEOUT_MS);
     while (Date.now() < deadline) {
-      if (fs.existsSync(this.managedDevtoolsFile)) {
-        return this.fetchPageTarget(await this.devtoolsListUrlFromFile(this.managedDevtoolsFile));
-      }
-      for (const listURL of await managedCdpListURLs(userDataDir)) {
-        try {
-          return await this.fetchPageTarget(listURL);
-        } catch {
-          // Continue until the managed main process publishes the workspace.
-        }
+      if (launchError) throw new Error(`Codex 启动失败：${launchError.code || "进程创建失败"}。`);
+      try {
+        return await this.resolvePageTarget({ deadline, attachOnly: true });
+      } catch (error) {
+        this.recordConnectionDiagnostic(`托管启动等待 CDP：${error.message}`);
       }
       if (child.exitCode !== null) {
         if (launcherExitsAfterStart && child.exitCode === 0) {
@@ -2371,6 +2558,7 @@ class CodexDesktopController extends CdpPageClient {
     const userDataDir = firstNonEmpty(this.managedUserDataDir, this.options.userDataDir, process.env.PRISM_CODEX_USER_DATA_DIR, defaultProfileDir());
     await this.close().catch(() => {});
     await stopExistingCodexProcess(userDataDir);
+    if (!(await waitForCodexStopped(this.options.stopTimeoutMs || 15000, userDataDir))) throw new Error("Codex 旧实例未退出，已取消托管重启。");
     const target = await this.launchManagedTarget();
     this.pageTarget = target;
     await this.connectToPage(target.webSocketDebuggerUrl);
@@ -4553,6 +4741,15 @@ module.exports = {
     FLAT_INTELLIGENCE_MODEL_CONTROL_ID,
     windowsProfileDir,
     windowsListeningPortsFromJSON,
+    windowsListeningURLsFromJSON,
+    netstatListeningURLs,
+    managedCdpListURLs,
+    listCodexProcesses,
+    windowsCodexProcess,
+    normalizedProfilePath,
+    devtoolsListURLsFromFile,
+    quoteWindowsArgument,
+    windowsStoreLaunchScript,
     processUserDataDir,
     processMatchesUserDataDir,
     managedCdpProcessCandidates,
