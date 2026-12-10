@@ -1,7 +1,7 @@
 {
   "name": "codex-automation-plugin",
   "private": true,
-  "version": "0.1.56",
+  "version": "0.1.57",
   "description": "Codex desktop automation adapter scaffold",
   "main": "index.js",
   "scripts": {
@@ -12,7 +12,7 @@
     "better-sqlite3": "12.11.1"
   },
   "engines": {
-    "node": ">=22 <23"
+    "node": ">=22.13.1 <23"
   },
   "license": "MIT"
 }
