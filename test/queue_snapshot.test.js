@@ -42,7 +42,7 @@ test("queue signature changes when the native more-actions capability changes", 
 
 test("queue snapshots never open or sample native item menus", () => {
   const source = fs.readFileSync(path.join(__dirname, "..", "codex_cdp.js"), "utf8");
-  const start = source.indexOf("  async queuedMessageState()");
+  const start = source.indexOf("  async queuedMessageState(");
   const end = source.indexOf("\n  async openQueuedMessageMenu", start);
   const method = source.slice(start, end);
 
@@ -107,7 +107,7 @@ test("queue controls do not wait behind a menu session opened for the same item"
   const method = source.slice(start, end);
 
   assert.ok(start >= 0 && end > start);
-  assert.match(method, /await controller\.executeQueuedMessageAction\(normalizedAction, itemID\)/);
+  assert.match(method, /await controller\.executeQueuedMessageAction\(normalizedAction, itemID, threadID\)/);
   assert.doesNotMatch(method, /runExclusiveDesktopControl/);
   assert.match(method, /scheduleDesktopWatchBurst\(threadID, "queue\.control"\)/);
 });

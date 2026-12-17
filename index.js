@@ -5317,6 +5317,7 @@ function queueDirectSignature(queue = null) {
     items: items.map((item) => ({
       id: firstNonEmpty(item && item.id),
       content: firstNonEmpty(item && item.content),
+      client_message_id: firstNonEmpty(item && item.client_message_id),
       actions: actions(item && item.actions),
       has_more_actions: item && item.has_more_actions === true,
     })),
@@ -5327,7 +5328,7 @@ function queueDirectSignature(queue = null) {
 async function currentDesktopQueueSnapshot(threadID = "", controller = null) {
   if (!isThreadID(threadID)) return null;
   const activeController = controller || await codexDesktopController();
-  return activeController.queuedMessageState().catch(() => null);
+  return activeController.queuedMessageState(threadID);
 }
 
 async function waitForDesktopQueueChange(controller, previousQueue, timeoutMs = 1800) {
@@ -5596,7 +5597,7 @@ async function controlCodexQueue(threadID = "", action = "", target = null) {
   // this queue item. Menu actions never enter a watcher snapshot and must use
   // menu_session.describe/apply instead. They must not wait behind a menu
   // session either: the user just opened that session to invoke this action.
-  const liveQueue = await controller.queuedMessageState();
+  const liveQueue = await controller.queuedMessageState(threadID);
   logControlDebug("queue.state_read", {
     action: normalizedAction,
     thread_id: threadID,
@@ -5617,7 +5618,7 @@ async function controlCodexQueue(threadID = "", action = "", target = null) {
   logControlDebug("queue.target_verified", {
     action: normalizedAction, thread_id: threadID, queue_item_id: itemID, cost_ms: Date.now() - startedAt,
   });
-  await controller.executeQueuedMessageAction(normalizedAction, itemID);
+  await controller.executeQueuedMessageAction(normalizedAction, itemID, threadID);
   logControlDebug("queue.click_submitted", {
     action: normalizedAction, thread_id: threadID, queue_item_id: itemID, cost_ms: Date.now() - startedAt,
   });
@@ -6120,19 +6121,16 @@ async function send(session, msg) {
     const controller = await codexDesktopController();
     const sendActionLabel = attachments.length ? "send.cdpMessageWithAttachments" : "send.cdpMessage";
     const sendActionStartedAt = Date.now();
-    let submission = null;
-    try {
-      submission = await controller.sendMessage({
-        text,
-        attachments: attachments.map((attachment) => ({
-          localPath: attachment.LocalPath,
-          name: attachment.Name,
-          mimeType: attachment.MIMEType,
-        })),
-      });
-    } catch (error) {
-      throw error;
-    }
+    const submission = await controller.sendMessage({
+      threadID,
+      clientMessageID: firstNonEmpty(msg && msg.PrismMessageID),
+      text,
+      attachments: attachments.map((attachment) => ({
+        localPath: attachment.LocalPath,
+        name: attachment.Name,
+        mimeType: attachment.MIMEType,
+      })),
+    });
     rememberThreadAttachmentNames(threadID, firstNonEmpty(msg && msg.PrismMessageID), text, attachments, sendStartedAt);
     logTiming(sendActionLabel, sendActionStartedAt);
     if (!runContext) {
@@ -6161,7 +6159,9 @@ async function send(session, msg) {
         ? "Codex Desktop opened a confirmation surface before submitting the message"
         : submission?.outcome === "queue_pending"
           ? "Codex Desktop accepted the queue action; waiting for the native queue item"
-        : "message pasted into Codex Desktop active thread",
+        : submission?.outcome === "queue_visible"
+          ? "Codex Desktop 已显示原生排队消息"
+          : "message pasted into Codex Desktop active thread",
     };
   });
 }

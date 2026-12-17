@@ -21,6 +21,7 @@ const {
 } = requireCdpRuntime();
 
 const execFileAsync = promisify(execFile);
+const { QueueReceipts, newQueueItem, digest: queueTextDigest } = require("./queue_receipts");
 const {PLAN_IMPLEMENT_OPTION, questionOwnerSource, validateQuestionAnswers} = require("./question_surface");
 
 // Codex stores thread cwds with the Windows long-path prefix ("\\\\?\E:\...")
@@ -453,18 +454,8 @@ function composerAttachmentStateSource() {
   `;
 }
 
-// 两代 Codex 都通过原生主按钮提交。由同一个解析器确认按钮及其状态，
-// 候选不唯一或结构未知时停下，避免把听写、语音或停止按钮当成发送。
-function composerPrimaryActionFactsSource() {
+function committedFiberSource() {
   return `
-    const prismComposerPrimaryActionFacts = () => {
-      const visible = (element) => {
-        const rect = element && element.getBoundingClientRect();
-        return Boolean(rect && rect.width > 0 && rect.height > 0);
-      };
-      const enabled = (element) => Boolean(
-        element && !element.disabled && element.getAttribute('aria-disabled') !== 'true'
-      );
       // DOM 可以指向任一 alternate；bailout 复用 child 时，return 链并不代表已提交分支。
       // 复用问答控件的共享子树判定，每一级祖先也必须解析当前 Fiber。
       const composerOwn = (value, key) => {
@@ -534,6 +525,22 @@ function composerPrimaryActionFactsSource() {
         }
         return currentFiber(fiber);
       };
+  `;
+}
+
+// 两代 Codex 都通过原生主按钮提交。由同一个解析器确认按钮及其状态，
+// 候选不唯一或结构未知时停下，避免把听写、语音或停止按钮当成发送。
+function composerPrimaryActionFactsSource() {
+  return `
+    const prismComposerPrimaryActionFacts = () => {
+      const visible = (element) => {
+        const rect = element && element.getBoundingClientRect();
+        return Boolean(rect && rect.width > 0 && rect.height > 0);
+      };
+      const enabled = (element) => Boolean(
+        element && !element.disabled && element.getAttribute('aria-disabled') !== 'true'
+      );
+      ${committedFiberSource()}
       const isPrimaryButton = (props) => props && typeof props.ariaLabel === 'string' &&
         typeof props.onClick === 'function' && (
           (typeof props.isLoading === 'boolean' && typeof props.disabled === 'boolean' && props.Icon) ||
@@ -859,44 +866,59 @@ function queueDOMHelpersSource() {
       return rect.width > 0 && rect.height > 0;
     };
     const queueText = (el) => (el ? (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim() : '');
-    const queueFiber = (el) => {
-      const key = el && Object.keys(el).find((name) => name.startsWith('__reactFiber$'));
-      return key ? el[key] : null;
-    };
+    ${committedFiberSource()}
+    const queueFiber = committedFiber;
+    const queueMetaCache = new WeakMap();
     const queueMessageMeta = (el) => {
-      for (let node = el; node; node = node.parentElement) {
-        // Codex currently nests the queue item identity below animation and
-        // portal wrappers. Bound the walk without cutting off its messageId.
-        for (let fiber = queueFiber(node), depth = 0; fiber && depth < 32; fiber = fiber.return, depth += 1) {
-          const props = fiber.memoizedProps;
-          if (!props || typeof props !== 'object') continue;
-          const id = String(props.messageId || props.message_id || '').trim();
-          if (!id) continue;
-          return {
-            id,
-            content: String(props.messageText || props.message_text || '').trim(),
-            queueingEnabled: props.isQueueingEnabled === true,
-          };
+      if (queueMetaCache.has(el)) return queueMetaCache.get(el);
+      // 新版的队列项和通用预览组件分层渲染。只接受队列专用 owner，
+      // 避免把普通消息、草稿或工具栏上同名的 message 属性当成排队消息。
+      let meta = null;
+      let preview = '';
+      for (let fiber = queueFiber(el), depth = 0; fiber && depth < 64; fiber = currentFiber(fiber.return), depth++) {
+        const props = fiber.memoizedProps;
+        if (!props || typeof props !== 'object') continue;
+        if (typeof props.onDelete === 'function') {
+          preview = (typeof props.fullText === 'string' && props.fullText.trim())
+            || (typeof props.text === 'string' && props.text.trim()) || preview;
         }
+        if (typeof props.isQueueingEnabled !== 'boolean') continue;
+        const nested = props.message && typeof props.message === 'object'
+          && (typeof props.onSendNowMessage === 'function' || typeof props.onDeleteMessage === 'function');
+        const id = String(nested ? props.message.id || '' : props.messageId || props.message_id || '').trim();
+        if (!id || (!nested && !props.isQueueingEnabled)) continue;
+        const text = nested ? props.message.text : props.messageText || props.message_text;
+        meta = { id, content: (typeof text === 'string' && text.trim()) || preview, owner: fiber };
+        break;
       }
-      return null;
+      queueMetaCache.set(el, meta);
+      return meta;
+    };
+    const queueFooter = () => {
+      const visible = [...document.querySelectorAll('[data-thread-scroll-footer="true"]')].filter(queueVisible);
+      return visible.length === 1 ? visible[0] : null;
     };
     const queueItemCarriers = () => {
-      const footer = ${visibleDesktopElementExpression('[data-thread-scroll-footer="true"]')};
-      if (!footer || !queueVisible(footer)) return [];
-      return [...footer.querySelectorAll('p')]
-        .filter(queueVisible)
-        .map((el) => ({ el, meta: queueMessageMeta(el) }))
-        .filter((entry) => Boolean(entry.meta?.id && entry.meta.queueingEnabled));
-    };
-    const queueItemIDForElement = (el) => {
-      const ids = new Set();
-      for (let node = el; node; node = node.parentElement) {
-        const meta = queueMessageMeta(node);
-        if (meta?.id) ids.add(meta.id);
+      const footer = queueFooter();
+      if (!footer) return [];
+      // 普通文本、Markdown 和纯附件没有固定的段落节点。按相同 owner
+      // 聚合同一行的预览、按钮和菜单，再找它们的最小公共容器。
+      const rows = new Map();
+      for (const el of footer.querySelectorAll('p, [role="group"], button, [role="button"]')) {
+        if (!queueVisible(el)) continue;
+        const meta = queueMessageMeta(el);
+        if (!meta) continue;
+        const row = rows.get(meta.id);
+        if (!row) rows.set(meta.id, { meta, elements: [el] });
+        else if (row.meta.owner !== meta.owner) row.ambiguous = true;
+        else {
+          row.elements.push(el);
+          if (!row.meta.content && meta.content) row.meta = meta;
+        }
       }
-      return ids.size === 1 ? [...ids][0] : '';
+      return [...rows.values()].filter(row => !row.ambiguous);
     };
+    const queueItemIDForElement = (el) => queueMessageMeta(el)?.id || '';
     const queueMenuTriggers = (root, itemID) => [...root.querySelectorAll('button, [role="button"]')]
       .filter(queueVisible)
       .filter((el) => (el.getAttribute('aria-haspopup') || '').toLowerCase() === 'menu')
@@ -905,21 +927,14 @@ function queueDOMHelpersSource() {
       .filter(queueVisible)
       .filter((el) => (el.getAttribute('aria-haspopup') || '').toLowerCase() !== 'menu')
       .filter((el) => queueItemIDForElement(el) === itemID)
+      // 排序手柄有可访问名称，但既不是引导也不是删除。
+      .filter((el) => !el.getAttribute('aria-roledescription') && el.getAttribute('aria-pressed') == null)
       .filter((el) => Boolean(queueRemoteActionDescriptor(el, 'item.direct')?.label));
-    const queueItemRootForCarrier = (carrier, itemID) => {
-      for (let root = carrier, depth = 0; root && depth < 12; root = root.parentElement, depth += 1) {
-        const matchingCarriers = [...root.querySelectorAll('p')]
-          .filter(queueVisible)
-          .filter((el) => queueMessageMeta(el)?.id === itemID);
-        // Only publish controls whose own Fiber ancestry resolves to this
-        // exact native message. A larger visual wrapper can also contain the
-        // sidebar or navigation controls and is never a queue-item scope.
-        if (matchingCarriers.length === 1) {
-          const direct = queueNamedDirectActions(root, itemID);
-          const triggers = queueMenuTriggers(root, itemID);
-          if (direct.length === 0 && triggers.length === 0) continue;
-          return { root, trigger: triggers.length === 1 ? triggers[0] : null };
-        }
+    const queueItemRootForCarrier = (elements, itemID) => {
+      for (let root = elements[0].parentElement, depth = 0; root && depth < 16; root = root.parentElement, depth++) {
+        if (!elements.every(el => root.contains(el))) continue;
+        const triggers = queueMenuTriggers(root, itemID);
+        return { root, trigger: triggers.length === 1 ? triggers[0] : null };
       }
       return null;
     };
@@ -965,7 +980,7 @@ function queueDOMHelpersSource() {
       // Portal menus can put the action owner well above the row's immediate
       // Fiber parent. The owner is still scoped by the exact queue trigger and
       // revalidated immediately before execution.
-      for (let fiber = queueFiber(el), depth = 0; fiber && depth < 32; fiber = fiber.return, depth += 1) {
+      for (let fiber = queueFiber(el), depth = 0; fiber && depth < 64; fiber = currentFiber(fiber.return), depth += 1) {
         const props = fiber.memoizedProps;
         if (!props || typeof props !== 'object') continue;
         for (const key of ['onClick', 'onSelect', 'onPress', 'onAction']) {
@@ -1015,9 +1030,9 @@ function queueDOMHelpersSource() {
     const queueItemEntries = () => {
       const byID = new Map();
       const carriers = queueItemCarriers();
-      for (const { el, meta } of carriers) {
+      for (const { elements, meta } of carriers) {
         if (!meta || !meta.id || byID.has(meta.id)) continue;
-        const location = queueItemRootForCarrier(el, meta.id);
+        const location = queueItemRootForCarrier(elements, meta.id);
         if (!location) continue;
         const direct = queueNamedDirectActions(location.root, meta.id)
           .map((el, index) => queueRemoteActionDescriptor(el, 'item.direct', index))
@@ -1108,11 +1123,11 @@ function queueDOMHelpersSource() {
     const queueLevelActionElements = () => {
       const items = queueItemEntries();
       if (!items.length) return [];
-      const footer = ${visibleDesktopElementExpression('[data-thread-scroll-footer="true"]')};
-      if (!footer || !queueVisible(footer)) return [];
+      const footer = queueFooter();
+      if (!footer) return [];
       return [...footer.querySelectorAll('button, [role="button"]')]
         .filter(queueVisible)
-        .filter((el) => !items.some((item) => item.root.contains(el)))
+        .filter((el) => !queueItemIDForElement(el) && !items.some((item) => item.root.contains(el)))
         .filter((el) => {
           const text = queueText(el);
           for (let node = el.parentElement, depth = 0; node && depth < 8; node = node.parentElement, depth += 1) {
@@ -1145,13 +1160,20 @@ function foregroundThreadIdExpression() {
     // Codex retains inactive conversation trees. The marker itself is always
     // display:none, so visibility must be checked on its layout parent.
     const candidates = [...document.querySelectorAll('[data-above-composer-conversation-id]')];
-    const foreground = candidates.find((marker) => {
+    const foreground = candidates.filter((marker) => {
       const parent = marker.parentElement;
       const rect = parent && parent.getBoundingClientRect();
       return Boolean(rect && rect.width > 0 && rect.height > 0);
     });
-    return normalizeThreadId(foreground && foreground.getAttribute('data-above-composer-conversation-id'));
+    const threadIds = [...new Set(foreground.map((marker) =>
+      normalizeThreadId(marker.getAttribute('data-above-composer-conversation-id'))).filter(Boolean))];
+    return threadIds.length === 1 ? threadIds[0] : '';
   })()`;
+}
+
+function foregroundScopedExpression(expression, threadID) {
+  if (!threadID) return expression;
+  return `(${foregroundThreadIdExpression()} === ${JSON.stringify(threadID)} ? ${expression} : null)`;
 }
 
 function visiblePermissionMenuRowsExpression() {
@@ -2389,6 +2411,7 @@ class CodexDesktopController extends CdpPageClient {
     this.managedAppPath = "";
     this.managedLauncherExitsAfterStart = false;
     this.connectionDiagnostics = [];
+    this.queueReceipts = new QueueReceipts();
   }
 
   recordConnectionDiagnostic(message) {
@@ -2678,9 +2701,29 @@ class CodexDesktopController extends CdpPageClient {
     );
   }
 
-  async focusComposer() {
-    const composer = composerEditableElementExpression();
-    await this.clickElement(composer);
+  // Electron 在窗口隐藏时可能延迟 5 秒才确认鼠标移动。输入框和队列按钮无需悬停，
+  // 一次校验会话、目标和遮挡后，直接发送原生按下与松开事件。
+  async clickComposerOrQueueElement(elementExpr, threadID) {
+    if (!threadID || await this.evaluate("document.hidden") !== true) {
+      return this.clickElement(elementExpr);
+    }
+    const point = await this.evaluate(`(() => {
+      const target = (${elementExpr});
+      if (!target || target.disabled || target.getAttribute('aria-disabled') === 'true') return null;
+      const rect = target.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+      return target.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
+    })()`);
+    if (!point) throw new Error("CDP target element not found");
+    for (const type of ["mousePressed", "mouseReleased"]) {
+      await this.send("Input.dispatchMouseEvent", { type, x: point.x, y: point.y, button: "left", clickCount: 1 });
+    }
+  }
+
+  async focusComposer(threadID = "") {
+    const composer = foregroundScopedExpression(composerEditableElementExpression(), threadID);
+    await this.clickComposerOrQueueElement(composer, threadID);
     await this.evaluate(`(() => { const el = (${composer}); if (!el) return false; el.focus(); return true; })()`);
   }
 
@@ -2701,10 +2744,11 @@ class CodexDesktopController extends CdpPageClient {
     }
   }
 
-  async clearComposer() {
-    await this.focusComposer();
+  async clearComposer(threadID = "") {
+    await this.focusComposer(threadID);
     await this.keyPress("a", [process.platform === "darwin" ? "meta" : "control"]);
     await sleep(40);
+    await this.assertForegroundThread(threadID);
     await this.keyPress("Backspace");
   }
 
@@ -2715,8 +2759,8 @@ class CodexDesktopController extends CdpPageClient {
     }
   }
 
-  async clearComposerAttachments() {
-    await this.evaluate(`(() => {
+  async clearComposerAttachments(threadID = "") {
+    const remove = `(() => {
       const visible = (element) => {
         const rect = element && element.getBoundingClientRect();
         return Boolean(rect && rect.width > 0 && rect.height > 0);
@@ -2731,12 +2775,14 @@ class CodexDesktopController extends CdpPageClient {
         button.click();
       }
       return buttons.length;
-    })()`);
+    })()`;
+    const result = await this.evaluate(foregroundScopedExpression(remove, threadID));
+    if (threadID && result === null) throw new Error("control_target_stale: Codex 桌面已切换会话。");
   }
 
-  async resetComposer() {
-    await this.clearComposerAttachments();
-    await this.clearComposer();
+  async resetComposer(threadID = "") {
+    await this.clearComposerAttachments(threadID);
+    await this.clearComposer(threadID);
   }
 
   async waitForComposerSendReady(timeoutMs = DEFAULT_ACTION_TIMEOUT_MS) {
@@ -2765,7 +2811,7 @@ class CodexDesktopController extends CdpPageClient {
     throw new Error(`queue_unavailable: native composer did not become submit-ready: ${JSON.stringify(diagnostic)}`);
   }
 
-  async clickComposerPrimaryButton(expectedSubmissionKind = "") {
+  async clickComposerPrimaryButton(expectedSubmissionKind = "", threadID = "") {
     const facts = await this.evaluate(composerPrimaryActionRuntimeExpression());
     if (!facts || facts.usable !== true || facts.enabled !== true || facts.submit_disabled === true) {
       throw new Error("control_target_stale");
@@ -2777,33 +2823,28 @@ class CodexDesktopController extends CdpPageClient {
     if (expectedSubmissionKind && expectedSubmissionKind !== submissionKind) {
       throw new Error("control_target_stale");
     }
-    const action = composerPrimaryActionElementExpression(submissionKind);
+    const action = foregroundScopedExpression(composerPrimaryActionElementExpression(submissionKind), threadID);
     const available = await this.evaluate(`Boolean(${action})`);
     if (!available) {
       throw new Error("control_target_stale");
     }
-    await this.clickElement(action);
+    await this.clickComposerOrQueueElement(action, threadID);
     return { submission_kind: submissionKind };
   }
 
-  async queuedMessageIDs() {
-    const queue = await this.queuedMessageState().catch(() => null);
-    return new Set((queue && Array.isArray(queue.items) ? queue.items : [])
-      .map((item) => String(item && item.id || "").trim())
-      .filter(Boolean));
+  async queuedMessageIDs(threadID = "") {
+    // 采样失败不能当成空队列，否则已有条目会被认作本次新增。
+    const queue = await this.queuedMessageState(threadID);
+    return new Set((queue?.items || []).map(item => item.id));
   }
 
-  async waitForQueuedMessageSubmission(previousQueueItemIDs, timeoutMs = 900) {
-    const previous = previousQueueItemIDs instanceof Set ? previousQueueItemIDs : new Set();
+  async waitForQueuedMessageSubmission(previousQueueItemIDs, timeoutMs = 900, threadID = "", text = "") {
     const deadline = Date.now() + timeoutMs;
+    const textHash = text ? queueTextDigest(text) : "";
     while (Date.now() < deadline) {
-      const queue = await this.queuedMessageState().catch(() => null);
-      const item = queue && Array.isArray(queue.items)
-        ? queue.items.find((candidate) => {
-          const id = String(candidate && candidate.id || "").trim();
-          return id && !previous.has(id);
-        })
-        : null;
+      // 本次提交观察期间不要让上一次尚未确认的回执认领新行。
+      const queue = await this.queuedMessageState(threadID, { projectReceipts: false }).catch(() => null);
+      const item = newQueueItem(queue?.items || [], previousQueueItemIDs, textHash);
       if (item) {
         return { outcome: "queue_visible", queue_item_id: String(item.id) };
       }
@@ -2852,7 +2893,7 @@ class CodexDesktopController extends CdpPageClient {
     throw new Error("Codex message submission did not complete in time.");
   }
 
-  async attachLocalFile(localPath, fileName = "", mimeType = "") {
+  async attachLocalFile(localPath, fileName = "", mimeType = "", threadID = "") {
     const resolvedPath = path.resolve(String(localPath || ""));
     if (!resolvedPath || !fs.existsSync(resolvedPath)) {
       throw new Error("Codex CDP 本地附件不存在。");
@@ -2861,7 +2902,7 @@ class CodexDesktopController extends CdpPageClient {
       name: firstNonEmpty(fileName, path.basename(resolvedPath)),
       mimeType: firstNonEmpty(mimeType, "application/octet-stream"),
     };
-    await this.focusComposer();
+    await this.focusComposer(threadID);
     // Browser-created Files lose Electron's native filesystem backing. Even
     // adding File.path does not help getPathForFile(), so image handlers fall
     // back to data URIs which local Codex turns cannot open as image paths.
@@ -2881,7 +2922,7 @@ class CodexDesktopController extends CdpPageClient {
       const target = await this.send('DOM.querySelector', { nodeId: dom.root.nodeId, selector: `#${inputID}` });
       if (!target.nodeId) throw new Error('native_attachment_file_transport_unavailable');
       await this.send('DOM.setFileInputFiles', { nodeId: target.nodeId, files: [resolvedPath] });
-      injection = await this.evaluate(`(async () => {
+      const inject = `(async () => {
       const composer = ${composerContainerElementExpression()};
       if (!composer) return { ok: false, reason: 'composer_missing' };
       const fiberFor = (element) => {
@@ -2934,10 +2975,12 @@ class CodexDesktopController extends CdpPageClient {
         }
       }
       return invoked > 0 ? { ok: true, handler_count: invoked } : { ok: false, reason: 'native_attachment_handler_unavailable' };
-      })()`);
+      })()`;
+      injection = await this.evaluate(foregroundScopedExpression(inject, threadID));
     } finally {
       await this.evaluate(`document.getElementById(${JSON.stringify(inputID)})?.remove()`).catch(() => {});
     }
+    if (threadID && injection === null) throw new Error("control_target_stale: Codex 桌面已切换会话。");
     if (!injection || injection.ok !== true) {
       const reason = firstNonEmpty(injection && injection.reason, "native_attachment_injection_failed");
       throw new Error(`Codex CDP attachment injection unavailable: ${reason}${injection?.detail ? ` (${String(injection.detail).slice(0, 240)})` : ""}`);
@@ -2968,9 +3011,11 @@ class CodexDesktopController extends CdpPageClient {
   }
 
   async sendMessage(payload = {}) {
+    const threadID = firstNonEmpty(payload.threadID);
     const text = firstNonEmpty(payload.text);
     const attachments = Array.isArray(payload.attachments) ? payload.attachments : [];
-    await this.resetComposer();
+    await this.assertForegroundThread(threadID);
+    await this.resetComposer(threadID);
     for (const attachment of attachments) {
       const localPath = firstNonEmpty(attachment && attachment.localPath, attachment && attachment.local_path);
       const name = firstNonEmpty(attachment && attachment.name);
@@ -2978,20 +3023,31 @@ class CodexDesktopController extends CdpPageClient {
       if (!localPath) {
         throw new Error("Codex CDP 缺少 Hub materialize 的本地附件路径。");
       }
-      await this.attachLocalFile(localPath, name, mimeType);
+      await this.assertForegroundThread(threadID);
+      await this.attachLocalFile(localPath, name, mimeType, threadID);
       await sleep(80);
     }
     if (text) {
+      await this.assertForegroundThread(threadID);
       await this.insertText(text);
     }
     const ready = await this.waitForComposerSendReady();
-    const previousQueueItemIDs = ready.submission_kind === "queue" ? await this.queuedMessageIDs() : null;
+    const previousQueueItemIDs = ready.submission_kind === "queue" ? await this.queuedMessageIDs(threadID) : null;
     await sleep(80);
-    const submission = await this.clickComposerPrimaryButton(ready.submission_kind);
-    if (submission.submission_kind === "queue") {
-      return this.waitForQueuedMessageSubmission(previousQueueItemIDs);
+    const submission = await this.clickComposerPrimaryButton(ready.submission_kind, threadID);
+    try {
+      const outcome = submission.submission_kind === "queue"
+        ? await this.waitForQueuedMessageSubmission(previousQueueItemIDs, 900, threadID, text)
+        : await this.waitForComposerSubmission();
+      await this.assertForegroundThread(threadID);
+      if (previousQueueItemIDs && payload.clientMessageID) {
+        this.queueReceipts.record(threadID, payload.clientMessageID, text, previousQueueItemIDs, outcome);
+      }
+      return outcome;
+    } catch (error) {
+      if (!threadID) throw error;
+      throw new Error("delivery_indeterminate: 已触发 Codex 桌面提交，但无法确认原线程中的结果。", { cause: error });
     }
-    return this.waitForComposerSubmission();
   }
 
   async composerRuntimeState() {
@@ -3265,14 +3321,17 @@ class CodexDesktopController extends CdpPageClient {
     throw new Error('control_target_stale: goal did not reach the requested state');
   }
 
-  async queuedMessageState() {
+  async queuedMessageState(threadID = "", { projectReceipts = true } = {}) {
     await this.ensureReady();
-    return this.evaluate(`(() => {
+    const read = `(() => {
       ${queueDOMHelpersSource()}
       const items = queueItemDescriptors();
-      if (!items.length) return null;
-      return { items, actions: queueLevelActions() };
-    })()`);
+      return { items, actions: items.length ? queueLevelActions() : [] };
+    })()`;
+    const result = await this.evaluate(foregroundScopedExpression(read, threadID));
+    if (!result) throw new Error("control_target_stale: Codex 桌面已切换会话。");
+    const queue = result.items.length ? result : null;
+    return threadID && projectReceipts ? this.queueReceipts.project(threadID, queue) : queue;
   }
 
   async openQueuedMessageMenu(itemID) {
@@ -3383,48 +3442,31 @@ class CodexDesktopController extends CdpPageClient {
     await sleep(160);
   }
 
-  async executeQueuedMessageAction(actionID, itemID = '') {
+  async executeQueuedMessageAction(actionID, itemID = '', threadID = '') {
     const normalizedActionID = String(actionID || '').trim();
     const normalizedItemID = String(itemID || '').trim();
     if (!normalizedActionID) throw new Error('control_target_stale: queue action is required');
-    const activateExpression = (scope) => `(() => {
+    // 取点击坐标时再次核对前台、条目、动作指纹及可用性。条目已消费时绝不点击相邻行。
+    const target = `(() => {
       ${queueDOMHelpersSource()}
-      const activate = (el) => {
-        if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
-        el.focus && el.focus();
-        const pointer = { bubbles: true, cancelable: true, pointerId: 1, pointerType: 'mouse', button: 0, buttons: 1 };
-        const down = { bubbles: true, cancelable: true, button: 0, buttons: 1 };
-        const up = { bubbles: true, cancelable: true, button: 0, buttons: 0 };
-        try { el.dispatchEvent(new PointerEvent('pointerdown', pointer)); } catch {}
-        try { el.dispatchEvent(new MouseEvent('mousedown', down)); } catch {}
-        try { el.dispatchEvent(new PointerEvent('pointerup', { ...pointer, buttons: 0 })); } catch {}
-        try { el.dispatchEvent(new MouseEvent('mouseup', up)); } catch {}
-        try { el.dispatchEvent(new MouseEvent('click', up)); } catch {}
-        return true;
-      };
       const actionID = ${JSON.stringify(normalizedActionID)};
       const itemID = ${JSON.stringify(normalizedItemID)};
-      const candidates = ${scope === 'queue'
-          ? 'queueLevelActions()'
-          : `(() => { const item = queueItemDescriptors().find((entry) => entry.id === itemID); return item ? item.actions : []; })()`};
-      const matched = candidates.find((action) => action && action.id === actionID && action.available !== false);
-      if (!matched) return false;
-      const elements = ${scope === 'queue'
-          ? 'queueLevelActionElements()'
-          : 'queueDirectActionElements(itemID)'};
-      const element = elements.find((el, index) => {
-        const descriptor = queueRemoteActionDescriptor(el, ${JSON.stringify(scope === 'queue' ? 'queue' : 'item.direct')}, index);
-        return descriptor && descriptor.id === actionID;
+      const elements = itemID ? queueDirectActionElements(itemID) : queueLevelActionElements();
+      const matches = elements.filter((el, index) => {
+        const action = queueRemoteActionDescriptor(el, itemID ? 'item.direct' : 'queue', index);
+        return action && action.id === actionID && action.available;
       });
-      return activate(element);
+      if (matches.length !== 1) return null;
+      const button = matches[0];
+      button.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+      const rect = button.getBoundingClientRect();
+      const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      return hit && button.contains(hit) ? button : null;
     })()`;
-    let clicked = false;
-    if (normalizedItemID) {
-      clicked = await this.evaluate(activateExpression('direct'));
-    } else {
-      clicked = await this.evaluate(activateExpression('queue'));
-    }
-    if (!clicked) {
+    try {
+      await this.clickComposerOrQueueElement(foregroundScopedExpression(target, threadID), threadID);
+    } catch (error) {
+      if (error.message !== "CDP target element not found") throw error;
       throw new Error('control_target_stale: queue action is no longer present in the current desktop UI');
     }
     await sleep(160);
@@ -3440,6 +3482,12 @@ class CodexDesktopController extends CdpPageClient {
     if (!normalized) return false;
     const current = String(await this.currentThreadId()).trim();
     return current === normalized || current.endsWith(`:${normalized}`);
+  }
+
+  async assertForegroundThread(threadID) {
+    if (threadID && !await this.evaluate(foregroundScopedExpression("true", threadID))) {
+      throw new Error("control_target_stale: Codex 桌面已切换会话。");
+    }
   }
 
   async projectIdForCwd(cwd) {
