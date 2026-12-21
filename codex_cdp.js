@@ -11,9 +11,12 @@ const { readSharedWindowLease, codexNavigation, loopbackOrigin } = require("./sh
 const managed = require("./managed_host");
 
 function sharedSource(options = {}) {
-  if (!options.sharedHost && process.platform !== "darwin") return null;
+  // An injected host already owns its profile and executable. In particular,
+  // don't synchronously query the Windows Store while a probe is in flight.
+  if (options.sharedHost) return options.sharedHost;
+  if (process.platform !== "darwin") return null;
   const profile = firstNonEmpty(process.env.PRISM_CODEX_USER_DATA_DIR) || defaultProfileDir();
-  if (!options.sharedHost && options.userDataDir && path.resolve(options.userDataDir) !== path.resolve(profile)) return null;
+  if (options.userDataDir && path.resolve(options.userDataDir) !== path.resolve(profile)) return null;
   return managed.sharedOptions(options, profile, codexAppPath());
 }
 

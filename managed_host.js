@@ -87,7 +87,6 @@ function sharedDirectory() {
 }
 
 function sharedOptions(options, profile, app) {
-  if (options.sharedHost) return options.sharedHost;
   // Explicit CDP endpoints are never silently redirected to another process.
   if (process.env.PRISM_CODEX_CDP_URL || options.cdpUrl || process.env.PRISM_CODEX_CDP_PORT || options.cdpPort)
     return null;
