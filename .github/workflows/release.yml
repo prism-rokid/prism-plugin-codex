@@ -58,14 +58,13 @@ jobs:
       - name: Verify manifest and release version
         shell: bash
         run: node scripts/verify-release.mjs
-      - name: Protocol probe on the target runner
-        run: node scripts/probe.mjs
       - name: Keep only runtime dependencies
         run: npm prune --omit=dev
       - name: Stage target package
         shell: bash
         run: |
-          node scripts/stage-release.mjs
+          staged=$(node scripts/stage-release.mjs codex)
+          node scripts/probe.mjs "$staged"
           plugin_id=$(node -e "console.log(require('fs').readFileSync('pluginbridge-plugin.yaml','utf8').match(/^id:\\s*(.+)$/m)[1].trim())")
           version=$(node -e "console.log(require('fs').readFileSync('pluginbridge-plugin.yaml','utf8').match(/^version:\\s*(.+)$/m)[1].trim())")
           tar -C "release/${plugin_id}-${version}-${PRISM_PLATFORM}" -czf "$PWD/release/${plugin_id}-${version}-${PRISM_PLATFORM}.tar.gz" .

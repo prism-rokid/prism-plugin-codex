@@ -22,7 +22,7 @@ await rm(destination, { recursive: true, force: true });
 await mkdir(destination, { recursive: true });
 const modules = plugin === "dot"
   ? ["index.cjs", "adapter.cjs", "delivery-ledger.cjs", "desktop.cjs", "navigation.cjs", "stdio.cjs", "surface.cjs"]
-  : ["index.js", "codex_cdp.js", "queue_receipts.js", "question_surface.js", "windows_sqlite.js"];
+  : ["index.js", "codex_cdp.js", "managed_host.js", "queue_receipts.js", "question_surface.js", "windows_sqlite.js"];
 for (const entry of [...modules, "node_modules", "package.json", "package-lock.json", "pluginbridge-plugin.yaml", "README.md"]) {
   await cp(resolve(source, entry), resolve(destination, entry), { recursive: true, verbatimSymlinks: true });
 }

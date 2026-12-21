@@ -8,6 +8,23 @@ const { spawn, execFile, execFileSync } = require("child_process");
 const { promisify } = require("util");
 const { readSharedWindowLease, codexNavigation, loopbackOrigin } = require("./shared/desktop-host.cjs");
 
+const managed = require("./managed_host");
+
+function sharedSource(options = {}) {
+  if (!options.sharedHost && process.platform !== "darwin") return null;
+  const profile = firstNonEmpty(process.env.PRISM_CODEX_USER_DATA_DIR) || defaultProfileDir();
+  if (!options.sharedHost && options.userDataDir && path.resolve(options.userDataDir) !== path.resolve(profile)) return null;
+  return managed.sharedOptions(options, profile, codexAppPath());
+}
+
+function usesManagedSharedHost(options) {
+  return Boolean(sharedSource(options));
+}
+
+function discoverHost(source, context, fresh = false) {
+  return managed.discover(source, context, isCodexMainPageTarget, processUserDataDir, fresh);
+}
+
 function requireCdpRuntime() {
   return require("@rokid-prism/pluginbridge-plugin-sdk/cdp-runtime");
 }
@@ -45,9 +62,24 @@ const DEFAULT_CONNECT_TIMEOUT_MS = 15000;
 const DEFAULT_READY_TIMEOUT_MS = 15000;
 const THREAD_SELECTION_TIMEOUT_MS = process.platform === "win32" ? 9000 : 4000;
 const SHARED_SWITCH_FAILURES = new Set([
-  "desktop_busy", "desktop_attachments", "sidebar_opening", "codex_thread_not_visible",
+  "desktop_busy", "desktop_attachments", "desktop_draft", "sidebar_opening", "codex_thread_not_visible",
   "codex_thread_ambiguous", "codex_thread_disabled", "codex_previous_thread_unavailable",
 ]);
+
+// Run the draft check and the sidebar navigation in the same renderer turn.
+// Only recovery of Hub's managed workspace needs this additional guard.
+function managedNavigation(threadID) {
+  return `(() => {
+    const visible = el => el.getClientRects().length && !el.closest('[inert],[hidden],[aria-hidden="true"]');
+    const editors = document.querySelectorAll('[contenteditable="true"], [contenteditable="plaintext-only"], textarea');
+    if ([...editors].some(el => visible(el) && (el.value ?? el.innerText ?? el.textContent ?? '').trim())) return 'desktop_draft';
+    // Some desktop versions expose only a localized Stop button.
+    const buttons = document.querySelectorAll('[data-codex-composer-root] button, [data-thread-scroll-footer] button');
+    if ([...buttons].some(el => visible(el) && /^(stop( generating| response| streaming| running| codex)?|停止(生成|运行|响应|回复)?|中断)($|\\s|[（(])/i
+        .test((el.getAttribute('aria-label') || el.getAttribute('title') || '').trim()))) return 'desktop_busy';
+    return ${codexNavigation(threadID)};
+  })()`;
+}
 
 // These vector prefixes are version-scoped Codex Desktop capabilities. They
 // are deliberately preferred over localized labels so a Chinese/English UI
@@ -1865,24 +1897,45 @@ function isCodexMainPageTarget(target) {
 }
 
 // Read-only binding for the host companion. Its native workspace contains many threads.
-async function bindCodexWindow(target) {
+async function bindCodexWindow(target, options = {}) {
   const origin = loopbackOrigin(target?.cdp_origin);
   if (!origin || !target.shared_window || !/^[a-z0-9_-]{1,128}$/iu.test(target.target_id)) throw new Error("Invalid shared workspace");
-  const response = await fetch(origin + "/json/list", { redirect: "error", signal: AbortSignal.timeout(1500) });
-  const matches = response.ok && (await response.json()).filter((page) => isCodexMainPageTarget(page) && page.id === target.target_id &&
-    page.webSocketDebuggerUrl === origin.replace("http:", "ws:") + "/devtools/page/" + target.target_id);
-  if (matches?.length !== 1) throw new Error("Shared Codex workspace unavailable");
-  const page = new CdpPageClient({ commandTimeoutMs: 3500 });
+  const deadline = performance.now() + 2500;
+  const page = new CdpPageClient({ commandTimeoutMs: 2500 });
   try {
-    await page.connectToPage(matches[0].webSocketDebuggerUrl, []);
-    if (!await page.evaluate(foregroundThreadIdExpression(), { awaitPromise: false })) throw new Error("Select a native Codex thread before binding");
-    return { ok: true, action: "desktop.bind", thread_id: "codex-workspace" };
+    return await managed.bounded({deadline}, async signal => {
+      const source = sharedSource(options);
+      let socket;
+      if (source) {
+        const current = await discoverHost(source, {deadline, signal}, true);
+        if (target.host_pid !== current.pid || target.host_start !== current.start ||
+            origin !== current.origin || target.target_id !== current.target.id) throw managed.failure("host_changed");
+        socket = current.target.webSocketDebuggerUrl;
+      } else {
+        const response = await fetch(origin + "/json/list", { redirect: "error", signal });
+        const matches = response.ok && (await response.json()).filter(item => isCodexMainPageTarget(item) &&
+          item.id === target.target_id && item.webSocketDebuggerUrl === origin.replace("http:", "ws:") + "/devtools/page/" + target.target_id);
+        if (matches?.length !== 1) throw new Error("Shared Codex workspace unavailable");
+        socket = matches[0].webSocketDebuggerUrl;
+      }
+      signal.throwIfAborted();
+      await page.connectToPage(socket, []);
+      signal.throwIfAborted();
+      if (!await page.evaluate(foregroundThreadIdExpression(), { awaitPromise: false })) throw new Error("Select a native Codex thread before binding");
+      return { ok: true, action: "desktop.bind", thread_id: "codex-workspace" };
+    });
   } finally {
     await page.close();
   }
 }
 
-function selectCodexMainPageTarget(targets, { hostLease = readSharedWindowLease(), preferredID = "" } = {}) {
+// A pinned endpoint or an explicit separate profile owns target selection.
+// Stale shared records must neither redirect it nor enable an OS deep link.
+function legacyLease(targetID = "") {
+  return managed.sharedDirectory() ? {shared_window: true, target_id: targetID} : readSharedWindowLease();
+}
+
+function selectCodexMainPageTarget(targets, { hostLease = null, preferredID = "" } = {}) {
   const candidates = (Array.isArray(targets) ? targets : []).filter((target) =>
     isCodexMainPageTarget(target) && (!hostLease || hostLease.shared_window || target.id !== hostLease.target_id),
   );
@@ -1941,6 +1994,16 @@ async function probeCodexMainPage(options = {}) {
 }
 
 async function diagnoseCodexMainPage(options = {}) {
+  const source = sharedSource(options);
+  if (source) {
+    try {
+      await discoverHost(source, options);
+      return { page: true, reachable: true };
+    } catch (error) {
+      const reason = /^(?:host|workspace)_/.test(error.code) ? error.code : "host_unverified";
+      return { page: false, reachable: reason === "workspace_ambiguous", reason };
+    }
+  }
   const controller = new CodexDesktopController(options);
   const overrideUrl = firstNonEmpty(process.env.PRISM_CODEX_CDP_URL, options.cdpUrl);
   const overridePort = firstNonEmpty(process.env.PRISM_CODEX_CDP_PORT, options.cdpPort ? String(options.cdpPort) : "");
@@ -1985,7 +2048,7 @@ async function diagnoseCodexMainPage(options = {}) {
       try {
         const deadline = Date.now() + 2000;
         const targets = await fetchCdpJSON(listURL, deadline);
-        if (selectCodexMainPageTarget(targets)) return { page: true, reachable: true };
+        if (selectCodexMainPageTarget(targets, { hostLease: legacyLease() })) return { page: true, reachable: true };
         if (reachable || !Array.isArray(targets)) continue;
         // 空列表也可能来自普通 HTTP 服务，检查 CDP 版本响应再确认可达。
         const protocol = await fetchCdpJSON(new URL("version", listURL).href, deadline);
@@ -2429,7 +2492,96 @@ class CodexDesktopController extends CdpPageClient {
     }), deadline, "Codex 进程与端口发现");
   }
 
+  async prepareHost(ctx = {}) {
+    const source = sharedSource(this.options);
+    return source ? discoverHost(source, ctx) : null;
+  }
+
+  async close() {
+    const host = this.hostConnection;
+    this.hostConnection = null;
+    if (host) await host.client.close();
+    await super.close();
+  }
+
+  async send(method, params) {
+    const ctx = this.options?.getDesktopContext?.();
+    managed.check(ctx);
+    const host = this.hostConnection;
+    if (ctx?.connection && host !== ctx.connection) throw managed.failure("host_changed");
+    if (!host) return super.send(method, params);
+    const {client} = host;
+    if (host.submission && method === "Input.dispatchMouseEvent" && params?.type === "mousePressed") {
+      host.submission.dispatched = true;
+    }
+    const result = await managed.bounded({
+      deadline: ctx?.deadline ?? performance.now() + 8000, signal: ctx?.signal,
+    }, () => client.send(method, params), () => void client.close());
+    if (this.hostConnection !== host) throw managed.failure("host_changed");
+    return result;
+  }
+
+  async attachSharedHost(source, ctx) {
+    managed.check(ctx);
+    if (ctx.connection) {
+      if (this.hostConnection !== ctx.connection || ctx.connection.client.ws?.readyState !== 1) throw managed.failure("host_changed");
+      return ctx.connection.current;
+    }
+    const previous = this.hostConnection;
+    const current = await discoverHost(source, ctx, Boolean(ctx.prepared));
+    managed.check(ctx);
+    if (ctx.prepared && current.key !== ctx.prepared.key) throw managed.failure("host_changed");
+    let host = this.hostConnection;
+    if (previous !== host && host?.current.key !== current.key) throw managed.failure("host_changed");
+    if (host?.current.key !== current.key || (!host.connecting && host.client.ws?.readyState !== 1)) {
+      // A dedicated SDK client per connection confines any late errors or
+      // open timeouts to their original socket and pending request map.
+      if (host) void host.client.close();
+      if (this.ws) void super.close();
+      // Bound the handshake separately. Preserve the SDK's longer command
+      // timeout for hidden windows, file injection and other user actions.
+      const client = new CdpPageClient({ commandTimeoutMs: 2000 });
+      this.hostConnection = host = { current, client, waiters: 0 };
+    }
+    if (!host.client.connected) {
+      host.waiters++;
+      try {
+        await managed.bounded({deadline: Math.min(ctx.deadline ?? Infinity, performance.now() + 2000), signal: ctx.signal},
+          () => host.connecting ??= host.client.connectToPage(current.target.webSocketDebuggerUrl));
+        host.client.options.commandTimeoutMs = this.options.commandTimeoutMs;
+        host.connecting = null;
+      } finally {
+        // Only the last waiter may tear down a shared handshake.
+        if (--host.waiters === 0 && !host.client.connected) {
+          if (this.hostConnection === host) this.hostConnection = null;
+          await host.client.close();
+        }
+      }
+    }
+    if (this.hostConnection !== host || host.client.ws?.readyState !== 1) throw managed.failure("host_changed");
+    ctx.connection = host;
+    this.pageTarget = current.target;
+    return current;
+  }
+
   async ensureReady() {
+    const ctx = this.options.getDesktopContext?.() || {};
+    managed.check(ctx);
+    const source = sharedSource(this.options);
+    let hostLease;
+    if (source) {
+      const current = await this.attachSharedHost(source, ctx);
+      hostLease = {shared_window: true, target_id: current.target.id};
+    } else {
+      if (ctx.prepared || ctx.connection) throw managed.failure("host_changed");
+      if (this.hostConnection) await this.close();
+      await this.ensureStandaloneConnection();
+      hostLease = legacyLease(this.pageTarget?.id);
+    }
+    return this.ensureWorkspace(hostLease, ctx);
+  }
+
+  async ensureStandaloneConnection() {
     // Check both the connected flag AND the actual ws readyState. The onclose handler
     // clears `connected`, but there is a window where the socket drops without onclose
     // firing yet, leaving connected=true while ws.readyState is CLOSING/CLOSED.
@@ -2440,7 +2592,9 @@ class CodexDesktopController extends CdpPageClient {
       this.pageTarget = target;
       await this.connectToPage(target.webSocketDebuggerUrl);
     }
-    const hostLease = readSharedWindowLease();
+  }
+
+  async ensureWorkspace(hostLease, ctx) {
     const otherForeground = hostLease?.shared_window && this.pageTarget?.id === hostLease.target_id &&
       await this.evaluate(`(() => {
         if (${foregroundThreadIdExpression()}) return false;
@@ -2453,7 +2607,8 @@ class CodexDesktopController extends CdpPageClient {
       const previous = canSwitch && await this.restoreSharedWindowCodexThread();
       const switchFailure = SHARED_SWITCH_FAILURES.has(previous) ? previous : "";
       if (!previous || switchFailure) {
-        await this.close();
+        if (!sharedTarget) await this.close();
+        if (previous === "desktop_draft") throw managed.failure("desktop_draft");
         if (previous === "desktop_attachments") throw new Error("The shared ChatGPT window has a pending attachment");
         if (previous === "desktop_busy") throw new Error("The shared ChatGPT window is handling a desktop action");
         const error = new Error(`Codex desktop surface is unavailable while another agent is in the foreground${switchFailure ? ` (${switchFailure})` : ""}`);
@@ -2475,33 +2630,39 @@ class CodexDesktopController extends CdpPageClient {
       }
       if (!restored) throw new Error("Could not verify the restored Codex conversation");
     }
-    await this.waitForReady();
+    if (ctx.observing) {
+      if (!await this.evaluate(`Boolean(${composerContainerElementExpression()})`)) throw managed.failure("workspace_pending");
+    } else {
+      await this.waitForReady();
+    }
     await this.installInteractiveSurfaceCapabilityTracker();
     return this;
   }
 
+  async navigateSharedThread(threadID) {
+    const expression = this.hostConnection ? managedNavigation(threadID) : codexNavigation(threadID);
+    const result = await this.evaluate(expression);
+    if (result !== "sidebar_opening") return result;
+    await sleep(200);
+    return this.evaluate(expression);
+  }
+
   async restoreSharedWindowCodexThread() {
     const requested = this.options.sharedWindowThreadID?.() || "";
+    if (!requested && this.hostConnection) return "codex_previous_thread_unavailable";
     const cwd = this.options.sharedWindowThreadCwd?.() || "";
-    const navigate = async (threadID) => {
-      const expression = codexNavigation(threadID);
-      const result = await this.evaluate(expression);
-      if (result !== "sidebar_opening") return result;
-      await sleep(200);
-      return this.evaluate(expression);
-    };
-    let result = await navigate(requested);
+    let result = await this.navigateSharedThread(requested);
     if (result === "codex_thread_not_visible" && requested && cwd) {
       const projectID = await this.projectIdForCwd(normalizeCwdForMatch(cwd)).catch(() => "");
       if (projectID && (await this.ensureProjectExpanded(projectID).catch(() => null))?.expanded === true) {
-        result = await navigate(requested);
+        result = await this.navigateSharedThread(requested);
       }
     }
-    if (result !== "codex_thread_not_visible" || !requested) return result;
+    if (result !== "codex_thread_not_visible" || !requested || this.hostConnection) return result;
     // Older rows sometimes only mount after returning to the Codex surface.
     // Callers still select and verify the requested thread before using it.
-    const previous = await navigate("");
-    if (previous === "desktop_busy" || previous === "desktop_attachments") return previous;
+    const previous = await this.navigateSharedThread("");
+    if (previous === "desktop_busy" || previous === "desktop_attachments" || previous === "desktop_draft") return previous;
     return previous && !SHARED_SWITCH_FAILURES.has(previous) ? previous : result;
   }
 
@@ -2542,6 +2703,8 @@ class CodexDesktopController extends CdpPageClient {
   }
 
   async resolvePageTarget({ deadline = Date.now() + (this.options.connectTimeoutMs || DEFAULT_CONNECT_TIMEOUT_MS), attachOnly = false } = {}) {
+    const source = sharedSource(this.options);
+    if (source) return (await discoverHost(source, {deadline: performance.now() + deadline - Date.now()})).target;
     const targetUserDataDir = firstNonEmpty(this.options.userDataDir, process.env.PRISM_CODEX_USER_DATA_DIR) || defaultProfileDir();
     const overrideUrl = firstNonEmpty(process.env.PRISM_CODEX_CDP_URL, this.options.cdpUrl);
     if (overrideUrl) {
@@ -2624,7 +2787,7 @@ class CodexDesktopController extends CdpPageClient {
     while (Date.now() < deadline) {
       try {
         const targets = await fetchCdpJSON(listUrl, deadline);
-        const page = selectCodexMainPageTarget(targets, { preferredID: this.pageTarget?.id });
+        const page = selectCodexMainPageTarget(targets, { hostLease: legacyLease(), preferredID: this.pageTarget?.id });
         if (page) {
           return page;
         }
@@ -3014,28 +3177,60 @@ class CodexDesktopController extends CdpPageClient {
     const threadID = firstNonEmpty(payload.threadID);
     const text = firstNonEmpty(payload.text);
     const attachments = Array.isArray(payload.attachments) ? payload.attachments : [];
-    await this.assertForegroundThread(threadID);
-    await this.resetComposer(threadID);
-    for (const attachment of attachments) {
+    const host = this.hostConnection;
+    const anonymous = host && !threadID;
+    // A new thread can remain anonymous until the first submit. Pin its
+    // native draft throughout composition and never navigate to recover it.
+    const checkTarget = async (hasAttachments = false, expectedText = "") => {
+      if (!anonymous) return this.assertForegroundThread(threadID);
+      const state = await this.currentThreadRuntimeState({ alreadyAttached: true });
+      if (this.hostConnection !== host || !payload.draftFingerprint || !state || state.current_thread_id ||
+          state.client_thread_id !== payload.draftFingerprint || state.running || state.waiting_approval ||
+          !state.composer_available || typeof state.composer_text !== "string" ||
+          queueTextDigest(state.composer_text) !== queueTextDigest(expectedText) ||
+          state.composer_has_attachments !== hasAttachments) {
+        throw managed.failure("draft_stale");
+      }
+    };
+    await checkTarget();
+    if (host && threadID) {
+      // A target restored by Desktop may already have its own local draft.
+      // Never send Select All / Backspace or remove cards from that editor.
+      const empty = await this.evaluate(foregroundScopedExpression(`(() => {
+        const editor = ${composerEditableElementExpression()};
+        if (!editor || (editor.value ?? editor.innerText ?? editor.textContent ?? '').trim()) return false;
+        return ![...document.querySelectorAll('.composer-attachment-surface')].some(el =>
+          el.getClientRects().length && !el.closest('[inert],[hidden],[aria-hidden="true"]'));
+      })()`, threadID));
+      if (empty === null) throw new Error("control_target_stale");
+      if (empty !== true) throw managed.failure("desktop_draft");
+    }
+    if (host) await this.focusComposer(threadID);
+    else await this.resetComposer(threadID);
+    for (const [index, attachment] of attachments.entries()) {
       const localPath = firstNonEmpty(attachment && attachment.localPath, attachment && attachment.local_path);
       const name = firstNonEmpty(attachment && attachment.name);
       const mimeType = firstNonEmpty(attachment && attachment.mimeType, attachment && attachment.mime_type);
       if (!localPath) {
         throw new Error("Codex CDP 缺少 Hub materialize 的本地附件路径。");
       }
-      await this.assertForegroundThread(threadID);
+      await checkTarget(index > 0);
       await this.attachLocalFile(localPath, name, mimeType, threadID);
       await sleep(80);
     }
     if (text) {
-      await this.assertForegroundThread(threadID);
+      await checkTarget(attachments.length > 0);
       await this.insertText(text);
     }
     const ready = await this.waitForComposerSendReady();
     const previousQueueItemIDs = ready.submission_kind === "queue" ? await this.queuedMessageIDs(threadID) : null;
     await sleep(80);
-    const submission = await this.clickComposerPrimaryButton(ready.submission_kind, threadID);
+    if (anonymous) await checkTarget(attachments.length > 0, text);
+    const attempt = { dispatched: false };
+    if (host) host.submission = attempt;
     try {
+      const submission = await this.clickComposerPrimaryButton(ready.submission_kind, threadID);
+      attempt.dispatched = true;
       const outcome = submission.submission_kind === "queue"
         ? await this.waitForQueuedMessageSubmission(previousQueueItemIDs, 900, threadID, text)
         : await this.waitForComposerSubmission();
@@ -3045,8 +3240,11 @@ class CodexDesktopController extends CdpPageClient {
       }
       return outcome;
     } catch (error) {
-      if (!threadID) throw error;
-      throw new Error("delivery_indeterminate: 已触发 Codex 桌面提交，但无法确认原线程中的结果。", { cause: error });
+      if ((!threadID && !host) || !attempt.dispatched) throw error;
+      throw Object.assign(new Error("delivery_indeterminate: 无法确认 Codex 是否已提交，请先核对原会话。", { cause: error }),
+        { code: "delivery_indeterminate" });
+    } finally {
+      if (host) delete host.submission;
     }
   }
 
@@ -3107,8 +3305,8 @@ class CodexDesktopController extends CdpPageClient {
     })()`);
   }
 
-  async currentThreadRuntimeState() {
-    await this.ensureReady();
+  async currentThreadRuntimeState({ alreadyAttached = false } = {}) {
+    if (!alreadyAttached) await this.ensureReady();
     return this.evaluate(`(() => {
       const textOf = (el) => (el ? (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim() : '');
       const visible = (el) => {
@@ -3560,6 +3758,12 @@ class CodexDesktopController extends CdpPageClient {
     if (!normalized) {
       return false;
     }
+    if (this.hostConnection) {
+      const selected = await this.navigateSharedThread(normalized);
+      if (selected === "codex_thread_not_visible") return false;
+      if (SHARED_SWITCH_FAILURES.has(selected)) throw managed.failure(selected);
+      return selected === normalized || selected?.endsWith(":" + normalized);
+    }
     const rowScript = `(() => {
       const target = ${JSON.stringify(normalized)};
       const rows = [...document.querySelectorAll('[data-app-action-sidebar-thread-row]')];
@@ -3593,10 +3797,15 @@ class CodexDesktopController extends CdpPageClient {
     // The sidebar row click is the Windows recovery path: the protocol deep
     // link activates the app through the OS handler there and can leave the
     // workspace without its composer. Other platforms keep the deep link.
-    const requireWindowScopedSelect = process.platform === "win32" || Boolean(this.pageTarget && readSharedWindowLease());
-    let clicked = requireWindowScopedSelect
-      ? await this.clickSidebarThreadRow(normalized).catch(() => false)
-      : false;
+    const context = this.options?.getDesktopContext?.();
+    managed.check(context);
+    const shared = Boolean(context?.connection || this.hostConnection);
+    const requireWindowScopedSelect = shared || process.platform === "win32" || Boolean(this.pageTarget && legacyLease());
+    const clickRow = () => {
+      const pending = this.clickSidebarThreadRow(normalized);
+      return shared ? pending : pending.catch(() => false);
+    };
+    let clicked = requireWindowScopedSelect && await clickRow();
     if (!clicked && requireWindowScopedSelect && cwd) {
       // Collapsed projects do not render their thread rows; expand the owning
       // project before giving up on the in-page switch.
@@ -3604,7 +3813,7 @@ class CodexDesktopController extends CdpPageClient {
       if (projectId) {
         const expansion = await this.ensureProjectExpanded(projectId).catch(() => null);
         if (expansion && expansion.expanded === true) {
-          clicked = await this.clickSidebarThreadRow(normalized).catch(() => false);
+          clicked = await clickRow();
         }
       }
     }
@@ -4863,6 +5072,7 @@ function createCodexDesktopController(options = {}) {
 }
 
 module.exports = {
+  usesManagedSharedHost,
   bindCodexWindow,
   CodexDesktopController,
   createCodexDesktopController,

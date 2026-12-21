@@ -10,8 +10,9 @@ const { execFile, spawn } = require("child_process");
 const { promisify } = require("util");
 const crypto = require("crypto");
 const { AsyncLocalStorage } = require("node:async_hooks");
-const { bindCodexWindow, createCodexDesktopController, normalizeCwdForMatch, diagnoseCodexMainPage, windowsCodexAppPath } = require("./codex_cdp");
+const { bindCodexWindow, createCodexDesktopController, normalizeCwdForMatch, diagnoseCodexMainPage, usesManagedSharedHost, windowsCodexAppPath } = require("./codex_cdp");
 const { desktopHostCoordination, withDesktopHostLock } = require("./shared/desktop-host.cjs");
+const { check: checkDesktopBudget, bounded: withinDesktopDeadline } = require("./managed_host");
 
 const execFileAsync = promisify(execFile);
 const CODEX_ROOT = process.platform === "win32"
@@ -88,7 +89,15 @@ const LIVE_CONTROL_CACHE_MAX = 256;
 const THREAD_METADATA_CACHE_MAX = 256;
 const liveControlOptionsCache = new Map();
 let desktopWatchTimer = null;
-let desktopWatchInFlight = false;
+let desktopWatchInFlight = null;
+let desktopWatchRetryTimer = null;
+let desktopWatchFailures = 0;
+const desktopWatchBurstTimers = new Set();
+const HOST_PROBE_MS = 1500;
+const HOST_DISCOVER_MS = 450;
+const HOST_WATCH_LOCK_MS = 500;
+const HOST_SELECT_MS = 4000;
+const HOST_CONTROL_WAIT_MS = 10000;
 let desktopControlInFlight = false;
 const desktopControlScope = new AsyncLocalStorage();
 // A control can finish after the native UI has already accepted a send, while
@@ -497,19 +506,37 @@ async function readAgentUsage() {
   return codexAccountUsageProjection ? JSON.parse(JSON.stringify(codexAccountUsageProjection)) : null;
 }
 
-async function codexDesktopController() {
+// ensureReady may need to leave Dot before the caller gets its controller.
+// Supply the requested native identity first, never a remembered sidebar row.
+function setDesktopControlTarget(threadID, cwd) {
+  const scope = desktopControlScope.getStore();
+  if (!scope?.active || !isThreadID(threadID)) return;
+  scope.threadID = threadID;
+  scope.cwd = firstNonEmpty(cwd, scope.cwd);
+}
+
+function desktopControllerInstance() {
   if (!codexDesktopControllerPromise) {
     codexDesktopControllerPromise = Promise.resolve(
       createCodexDesktopController({
         connectTimeoutMs: 15000,
         readyTimeoutMs: 15000,
-        canSwitchSharedWindow: () => desktopControlScope.getStore()?.active === true,
+        getDesktopContext: () => desktopControlScope.getStore(),
+        canSwitchSharedWindow: () => {
+          const scope = desktopControlScope.getStore();
+          return scope?.active === true && isThreadID(scope.threadID);
+        },
         sharedWindowThreadID: () => desktopControlScope.getStore()?.threadID,
         sharedWindowThreadCwd: () => desktopControlScope.getStore()?.cwd,
       }),
     );
   }
-  const controller = await codexDesktopControllerPromise;
+  return codexDesktopControllerPromise;
+}
+
+async function codexDesktopController() {
+  const controller = await desktopControllerInstance();
+  desktopControlScope.getStore()?.signal?.throwIfAborted();
   await controller.ensureReady();
   return controller;
 }
@@ -3743,13 +3770,29 @@ async function readHistory(session, limit) {
   return history.items;
 }
 
+// The shared controller belongs to the lock holder. A status RPC may run
+// concurrently with a submit and must not open or replace that connection.
+function observedDesktopDetail(threadID) {
+  if (desktopWatchState.unavailable || desktopWatchState.consecutiveInvalidPolls ||
+      desktopWatchState.lastValidThreadID !== threadID) return null;
+  let latest = null;
+  for (const { detailSnapshot: detail } of desktopWatchSubscribers.values()) {
+    if (detail?.native_conversation_id !== threadID || !detail.desktop_foreground || detail.detail_stale) continue;
+    if (!latest || detail.updated_at > latest.updated_at) latest = detail;
+  }
+  return latest;
+}
+
 async function readStatus(session, runID) {
   const threadID = firstNonEmpty(session && session.NativeThreadID, session && session.NativeSessionID);
   if (!isThreadID(threadID)) {
     throw new Error("codex readStatus requires a resolved Codex thread id");
   }
   const file = await findRolloutFile(threadID);
-  if (!file || !fs.existsSync(file)) {
+  const shared = usesManagedSharedHost();
+  const observed = shared ? observedDesktopDetail(threadID) : null;
+  const hasRollout = file && fs.existsSync(file);
+  if (!hasRollout && !observed) {
     return {
       available: false,
       active: false,
@@ -3762,7 +3805,7 @@ async function readStatus(session, runID) {
       steps: [],
     };
   }
-  const rawItems = readRolloutItems(file);
+  const rawItems = hasRollout ? readRolloutItems(file) : [];
   const decoded = decodeRunContext(runID);
   const sinceMs = decoded && decoded.thread_id === threadID ? Number(decoded.started_at || 0) : 0;
   let startIndex = -1;
@@ -3859,7 +3902,7 @@ async function readStatus(session, runID) {
   const model = currentModelFromItems(rawItems);
   const reasoningMode = currentReasoningModeFromItems(rawItems);
   let liveComposer = null;
-  const desktopState = await codexDesktopController()
+  const desktopState = shared ? null : await codexDesktopController()
     .then(async (controller) => {
       const snapshot = await controller.currentThreadRuntimeState().catch(() => null);
       const currentThreadId = snapshot && snapshot.current_thread_id ? String(snapshot.current_thread_id) : "";
@@ -3874,21 +3917,21 @@ async function readStatus(session, runID) {
   // Runtime-only notices such as Codex reconnect attempts are not persisted in
   // the rollout. Keep the latest watcher observation so the history relay can
   // emit a replacement for the active turn without polling CDP itself.
-  updateHistoryRuntimeNotices(threadID, desktopState && desktopState.runtime_notices);
+  if (!shared) updateHistoryRuntimeNotices(threadID, desktopState?.runtime_notices);
   const failed = completed && !finalText && (emptyComplete || Boolean(failureText));
-  if (desktopState && desktopState.running) {
+  if (desktopState?.running || (observed?.run?.interruptible && !completed)) {
     active = true;
     completed = false;
   }
-  const waitingApproval = Boolean(desktopState && desktopState.waiting_approval);
-  const queuePending = Boolean(desktopState && desktopState.queue_pending);
+  const waitingApproval = Boolean(desktopState?.waiting_approval || observed?.run?.approval_blocked);
+  const queuePending = Boolean(desktopState?.queue_pending || observed?.queue?.items?.length);
   const status = waitingApproval
     ? "waiting_approval"
     : failed ? "error"
       : completed ? "complete"
         : active ? "running"
           : "idle";
-  const primaryAction = desktopState && desktopState.primary_action ? String(desktopState.primary_action) : "";
+  const primaryAction = firstNonEmpty(observed?.primary_action, desktopState?.primary_action);
   const waiting = sinceMs && !steps.length;
   const statusSteps = steps.slice(-80);
   const phase = inferPhaseFromSteps(statusSteps);
@@ -3898,10 +3941,10 @@ async function readStatus(session, runID) {
   const runtimeStatusValue = waitingApproval ? "waiting_approval" : (waiting ? "waiting" : status);
   const currentModel = liveComposer && liveComposer.model && firstNonEmpty(liveComposer.model.id, liveComposer.model.displayName)
     ? liveComposer.model
-    : model;
+    : observed?.current_model || model;
   const currentReasoning = liveComposer && liveComposer.reasoning && firstNonEmpty(liveComposer.reasoning.key, liveComposer.reasoning.value)
     ? liveComposer.reasoning
-    : reasoningMode;
+    : observed?.current_reasoning || reasoningMode;
   const currentApprovalMode = liveComposer && liveComposer.approval && firstNonEmpty(liveComposer.approval.key, liveComposer.approval.value)
     ? liveComposer.approval
     : currentApprovalModeFromItems(rawItems);
@@ -3921,7 +3964,7 @@ async function readStatus(session, runID) {
     context,
     model: currentModel,
     reasoning_mode: currentReasoning,
-    interruptible: Boolean(desktopState && desktopState.interrupt_available) || active,
+    interruptible: Boolean(desktopState?.interrupt_available) || active,
     approval_blocked: waitingApproval,
     primary_action: primaryAction,
     phase,
@@ -4201,12 +4244,18 @@ async function startSessionWithMessage(req) {
   }
   // Codex keeps a new project draft anonymous until the first message is
   // submitted. Waiting here only adds a fixed delay to every mobile start.
-  const draftRuntime = await currentDesktopRuntimeSnapshot().catch(() => null);
+  const draftRuntime = controller.hostConnection
+    ? await controller.currentThreadRuntimeState({ alreadyAttached: true })
+    : await currentDesktopRuntimeSnapshot().catch(() => null);
   let threadID = firstNonEmpty(draftRuntime && draftRuntime.current_thread_id);
   if (!isNewDirectThreadID(threadID, previousThreadID)) {
     threadID = "";
   }
-  await controller.focusComposer();
+  if (!controller.hostConnection) {
+    await controller.focusComposer();
+  } else if (!threadID && !isReplaceableAnonymousDraft(draftRuntime)) {
+    throw draftStale("new desktop draft is no longer empty or readable");
+  }
   const startedAt = Date.now();
   // Persist the start attempt before submit. If Codex delays the real thread id
   // until after first send, retries must still refuse to create a duplicate.
@@ -4221,6 +4270,7 @@ async function startSessionWithMessage(req) {
   });
   const preSendCursor = isThreadID(threadID) ? await rolloutCursor(threadID) : { file: "", offset: 0 };
   await controller.sendMessage({
+    ...(controller.hostConnection ? { threadID, draftFingerprint: anonymousDraftFingerprint(draftRuntime) } : {}),
     text,
     attachments: attachments.map((attachment) => ({
       localPath: attachment.LocalPath,
@@ -4505,6 +4555,7 @@ async function startDraftWithMessage(req) {
     status: "launching",
   });
   await controller.sendMessage({
+    draftFingerprint: draft.client_thread_id,
     text,
     attachments: attachments.map((attachment) => ({
       localPath: attachment.LocalPath,
@@ -4965,7 +5016,7 @@ async function applyCodexMenuSession(threadID = "", target = null, options = {})
       message: appliedSurface ? "桌面正在等待确认。" : "桌面菜单操作已提交，等待状态同步。",
       details,
     };
-  });
+  }, { controller: options.controller });
 }
 
 function dedupeControlOptions(rows = []) {
@@ -5079,11 +5130,13 @@ function scheduleDesktopWatchBurst(threadID = "", reason = "") {
     return;
   }
   for (const delayMs of DESKTOP_WATCH_BURST_DELAYS_MS) {
-    setTimeout(() => {
+    const timer = setTimeout(() => {
+      desktopWatchBurstTimers.delete(timer);
       pollDesktopWatch().catch((error) => {
         console.error(`[codex] desktop watcher burst failed: thread_id=${threadID} reason=${reason || "unknown"} err=${error && error.message ? error.message : String(error)}`);
       });
     }, delayMs);
+    desktopWatchBurstTimers.add(timer);
   }
 }
 
@@ -5279,9 +5332,12 @@ async function selectCodexConversation(threadID = "") {
       const thread = await findThreadByID(threadID);
       cwd = firstNonEmpty(thread && thread.cwd);
     } catch {}
-    Object.assign(desktopControlScope.getStore(), { threadID, cwd });
+    const scope = desktopControlScope.getStore();
+    scope.signal?.throwIfAborted();
+    setDesktopControlTarget(threadID, cwd);
     const controller = await codexDesktopController();
     const alreadySelected = await controller.isThreadSelected(threadID);
+    scope.signal?.throwIfAborted();
     const selectResult = await controller.selectThread(threadID, cwd);
     // selectThread reports that a native switch was dispatched (a sidebar row
     // click on Windows, the protocol deep link elsewhere). The only meaningful
@@ -5289,7 +5345,9 @@ async function selectCodexConversation(threadID = "") {
     // actually reached the requested thread.
     const selected = Boolean(selectResult && selectResult.selected !== false)
       && await controller.isThreadSelected(threadID);
+    scope.signal?.throwIfAborted();
     if (selected) {
+      resetDesktopWatchBackoff();
       scheduleDesktopWatchBurst(threadID, "conversation.select");
     }
     return {
@@ -5363,8 +5421,6 @@ function runtimeWithLiveQueue(runtime = null, queue = null) {
       : (running ? activeAction : "send"),
   };
 }
-
-const WATCH_INTELLIGENCE_TTL_MS = 5000;
 
 async function currentDesktopConversationSnapshot(options = {}) {
   const suppliedController = options && options.controller ? options.controller : null;
@@ -5747,6 +5803,7 @@ async function controlSession(req) {
   const startedAt = Date.now();
   const session = req && req.session;
   const threadID = firstNonEmpty(session && session.NativeThreadID, session && session.NativeSessionID);
+  setDesktopControlTarget(threadID, session?.Cwd);
   const action = String(req && req.action || "").trim().toLowerCase();
   const target = req && req.target;
   const name = req && req.name;
@@ -5862,8 +5919,8 @@ async function resolveApproval(req) {
     throw new Error("codex resolveApproval requires an action id");
   }
   const input = String(firstNonEmpty(req && req.Input, req && req.input)).trim();
+  setDesktopControlTarget(threadID, session?.Cwd);
   const controller = await codexDesktopController();
-  const thread = await findThreadByID(threadID).catch(() => null);
   await selectRequiredCodexThread(controller, threadID);
   await controller.resolveApproval(actionID, input);
 }
@@ -5899,6 +5956,27 @@ async function describeCodexControls(threadID = "", options = {}) {
 
 }
 
+// The Hub can give up on a request without cancelling the Node RPC. Include
+// queueing in the deadline and invalidate work which wakes up after it.
+function withDesktopBudget(ms, operation, parentSignal) {
+  const scope = { signal: parentSignal, deadline: performance.now() + ms, active: false };
+  return withinDesktopDeadline(scope, (signal, stopTimer, cancelled) => {
+    scope.signal = signal;
+    return operation(scope, stopTimer, cancelled);
+  });
+}
+
+const SHARED_HOST_DIAGNOSTICS = {
+  host_stopped: "ChatGPT 已退出，可在 Prism Hub 启动托管。",
+  host_unmanaged: "ChatGPT 未使用托管配置，请在 Prism Hub 确认接管。",
+  host_ambiguous: "检测到多个 ChatGPT 实例，无法确定托管进程。",
+  host_unverified: "尚未核实 ChatGPT 托管进程。",
+  host_changed: "ChatGPT 托管进程已更换，请重新选择会话。",
+  host_timeout: "检查 ChatGPT 托管连接超时。",
+  workspace_pending: "正在等待 ChatGPT 工作区就绪。",
+  workspace_ambiguous: "无法确定要使用的 ChatGPT 工作区。",
+};
+
 function codexDiagnostic(installed, stateAvailable, cdp) {
   const Component = "Codex Desktop";
   const Facts = { state_available: stateAvailable, transport: "cdp", ...(cdp ? { transport_reachable: cdp.reachable } : {}) };
@@ -5911,6 +5989,11 @@ function codexDiagnostic(installed, stateAvailable, cdp) {
     Detail: "找不到会话索引或无法读取会话数据库。", Component, Actions: ["recheck"], Facts,
   };
   if (cdp.page) return { State: "ready", Code: "ready", Summary: "Codex 已连接", Component, Facts };
+  if (Object.hasOwn(SHARED_HOST_DIAGNOSTICS, cdp.reason)) return {
+    State: "unavailable", Code: cdp.reason, Summary: SHARED_HOST_DIAGNOSTICS[cdp.reason],
+    Component, Facts, Actions: ["host_stopped", "host_unmanaged"].includes(cdp.reason)
+      ? ["managed_relaunch", "recheck"] : ["recheck"],
+  };
   if (cdp.reachable) return {
     State: "unavailable", Code: "cdp_page_unavailable", Summary: "Codex 控制页面不可用",
     Detail: "CDP 已响应，但尚未找到 Codex 工作区页面。", Component, Actions: ["managed_relaunch", "recheck"], Facts,
@@ -5921,7 +6004,7 @@ function codexDiagnostic(installed, stateAvailable, cdp) {
   };
 }
 
-async function capability() {
+async function capability(probeMs = HOST_PROBE_MS) {
   const installed = codexInstalled();
   const database = stateDBPath();
   const sessionIndexExists = fs.existsSync(SESSION_INDEX);
@@ -5941,7 +6024,16 @@ async function capability() {
   const localStateAvailable = installed && (Boolean(database) || sessionIndexExists) && !stateReason;
   // Probe only the native CDP surface. Waiting for a visible workspace here
   // would block the 15s reverse-sync reconciliation that owns the watcher.
-  const cdp = localStateAvailable ? await diagnoseCodexMainPage() : null;
+  let cdp = null;
+  if (localStateAvailable) {
+    // A first Dot bind can ask for collaboration before either lease exists.
+    const bounded = usesManagedSharedHost() || (process.platform === "darwin" && probeMs === HOST_DISCOVER_MS);
+    cdp = bounded
+      ? await withDesktopBudget(probeMs, diagnoseCodexMainPage).catch((error) => ({
+        page: false, reachable: false, reason: error?.code === "host_timeout" ? "host_timeout" : "host_unverified",
+      }))
+      : await diagnoseCodexMainPage();
+  }
   const desktopControlAvailable = cdp?.page === true;
   const unavailableReason = stateReason || (!localStateAvailable
     ? process.platform === "win32" ? "找不到 Codex 桌面应用或会话数据；请检查应用路径和 CODEX_HOME。" : "codex_desktop_or_state_db_unavailable"
@@ -5973,7 +6065,9 @@ async function capability() {
 }
 
 async function discovery() {
-  const currentCapability = await capability();
+  // Hub already owns the shared lock while checking coordination support.
+  // An unreachable workspace does not invalidate this protocol handshake.
+  const currentCapability = await capability(HOST_DISCOVER_MS);
   return {
     PluginID: "codex",
     Surface: "codex-desktop",
@@ -5988,6 +6082,7 @@ async function discovery() {
     Verified: currentCapability.Available,
     Detail: currentCapability.Available
       ? "Codex Desktop CDP surface + local thread state available"
+      : usesManagedSharedHost() ? currentCapability.Diagnostics.Summary
       : process.platform === "win32" ? currentCapability.UnavailableReason
       : currentCapability.UnavailableReason === "codex_desktop_control_unavailable"
         ? "Codex Desktop control surface is not reachable through CDP"
@@ -6106,7 +6201,7 @@ async function send(session, msg) {
       throw new Error("codex send requires text or attachments");
     }
     if (isThreadID(threadID)) {
-      Object.assign(desktopControlScope.getStore(), { threadID, cwd: firstNonEmpty(session && session.Cwd) });
+      setDesktopControlTarget(threadID, session?.Cwd);
       runContext = {
         thread_id: threadID,
         started_at: sendStartedAt,
@@ -6958,34 +7053,75 @@ function enqueueDesktopControlMenuWarm(operation) {
   return run;
 }
 
-async function runExclusiveDesktopControl(operation) {
-  if (desktopControlScope.getStore()?.active) return operation();
-  return enqueueDesktopControlMenuWarm(async () => {
-    const scope = { active: true };
+async function runExclusiveDesktopControl(operation, { action = "", controller } = {}) {
+  const parent = desktopControlScope.getStore();
+  checkDesktopBudget(parent);
+  if (parent?.active) return operation();
+
+  const shared = usesManagedSharedHost();
+  const select = /^conversation[._]select$/i.test(String(action).trim());
+  const enqueue = (scope, stopTimer, cancelled) => enqueueDesktopControlMenuWarm(async () => {
+    checkDesktopBudget(scope);
     desktopControlInFlight = true;
     try {
-      while (desktopWatchInFlight) {
-        await sleep(25);
+      if (shared) {
+        desktopWatchInFlight?.abort();
+        const instance = controller || await desktopControllerInstance();
+        scope.prepared = await instance.prepareHost?.(scope);
+        checkDesktopBudget(scope);
+      } else {
+        while (desktopWatchInFlight) await sleep(25);
       }
-      const run = () => desktopControlScope.run(scope, operation);
-      return process.platform === "darwin" ? await withDesktopHostLock(run) : await run();
+      const run = () => {
+        checkDesktopBudget(scope);
+        // Only selection has an end-to-end budget. Never release a live
+        // submit/approval in response to expiry of its admission timeout.
+        if (!select) stopTimer?.();
+        scope.active = true;
+        const result = desktopControlScope.run(scope, operation);
+        return cancelled ? Promise.race([result, cancelled]) : result;
+      };
+      if (!shared && process.platform !== "darwin") return await run();
+      return await withDesktopHostLock(run, {
+        timeoutMs: shared ? Math.max(0, scope.deadline - performance.now()) : HOST_CONTROL_WAIT_MS,
+      });
     } finally {
       scope.active = false;
       desktopControlInFlight = false;
       flushDeferredDesktopWatchBursts();
     }
   });
+  if (!shared) return enqueue({});
+  return withDesktopBudget(select ? HOST_SELECT_MS : HOST_CONTROL_WAIT_MS, enqueue);
+}
+
+function deferDesktopWatch(error) {
+  if (!desktopWatchSubscribers.size || desktopWatchRetryTimer) return;
+  if (!desktopWatchFailures) {
+    const reason = Object.hasOwn(SHARED_HOST_DIAGNOSTICS, error?.code) ? error.code : "host_unverified";
+    console.error(`[codex] desktop watcher deferred: ${reason}`);
+  }
+  const delay = 1000 * 2 ** Math.min(desktopWatchFailures++, 3);
+  desktopWatchRetryTimer = setTimeout(() => {
+    desktopWatchRetryTimer = null;
+    pollDesktopWatch().catch(() => {});
+  }, delay);
+}
+
+function resetDesktopWatchBackoff() {
+  clearTimeout(desktopWatchRetryTimer);
+  desktopWatchRetryTimer = null;
+  desktopWatchFailures = 0;
 }
 
 async function pollDesktopWatch() {
-  if (process.platform === "darwin" && desktopWatchSubscribers.size > 0 && !desktopControlInFlight && !desktopWatchInFlight) {
-    return withDesktopHostLock(pollDesktopWatchUnlocked, { skipIfBusy: true });
-  }
-  return pollDesktopWatchUnlocked();
+  // Timers scheduled by a successful control must not inherit either its
+  // permission to navigate or its expired cancellation signal.
+  return desktopControlScope.exit(pollDesktopWatchOnce);
 }
 
-async function pollDesktopWatchUnlocked() {
-  if (desktopWatchSubscribers.size === 0) return;
+async function pollDesktopWatchOnce() {
+  if (desktopWatchSubscribers.size === 0 || desktopWatchRetryTimer) return;
   if (desktopWatchInFlight) {
     recordDesktopWatchMetric("polls_skipped_in_flight");
     logDesktopWatchTelemetry();
@@ -6999,20 +7135,48 @@ async function pollDesktopWatchUnlocked() {
   const startedAt = Date.now();
   recordDesktopWatchMetric("polls_started");
   let pollFailed = false;
-  desktopWatchInFlight = true;
+  const shared = usesManagedSharedHost();
+  const request = new AbortController();
+  desktopWatchInFlight = request;
   try {
-    const controller = await codexDesktopController();
-    const foregroundRuntime = await controller.currentThreadRuntimeState().catch(() => null);
-    const rawInteractiveSurface = await controller.readInteractiveSurface().catch(() => null);
-    const snapshot = await currentDesktopConversationSnapshot({
-      controller,
-      runtime: foregroundRuntime,
-      // A watcher only reads the closed state. Opening a menu belongs to an
-      // explicit describe/apply request and must never mutate the desktop UI.
-      allowMenuSampling: false,
-    });
+    const capture = async () => {
+      const controller = await codexDesktopController();
+      const foregroundRuntime = await controller.currentThreadRuntimeState().catch(() => null);
+      const rawInteractiveSurface = await controller.readInteractiveSurface().catch(() => null);
+      const snapshot = await currentDesktopConversationSnapshot({
+        controller,
+        runtime: foregroundRuntime,
+      });
+      checkDesktopBudget(desktopControlScope.getStore());
+      const threadID = snapshot?.runtime?.current_thread_id;
+      const interactiveControls = isThreadID(threadID) ? await readCodexInteractiveControls(controller) : [];
+      // A local click can change threads without changing the renderer.
+      if (shared && isThreadID(threadID) && !await controller.isThreadSelected(threadID)) return {};
+      return { snapshot, rawInteractiveSurface, interactiveControls };
+    };
+    let result;
+    if (shared) {
+      const controller = await desktopControllerInstance();
+      const prepared = await withDesktopBudget(HOST_PROBE_MS,
+        scope => controller.prepareHost({ ...scope, observing: true }), request.signal);
+      // Never wait behind another agent. Only revalidation and the live
+      // snapshot need the lock, not process discovery or history publishing.
+      result = await withDesktopHostLock(() => withDesktopBudget(HOST_WATCH_LOCK_MS,
+        scope => desktopControlScope.run({ ...scope, observing: true, prepared }, capture),
+        request.signal), { skipIfBusy: true });
+    } else {
+      result = process.platform === "darwin"
+        ? await withDesktopHostLock(capture, { skipIfBusy: true }) : await capture();
+    }
+    if (!result || request.signal.aborted) return;
+    const { snapshot, rawInteractiveSurface, interactiveControls } = result;
+    if (shared && !snapshot?.runtime) {
+      deferDesktopWatch({ code: "workspace_pending" });
+      reportDesktopWatchFailure();
+      return;
+    }
+    desktopWatchFailures = 0;
     const runtime = snapshot && snapshot.runtime && typeof snapshot.runtime === "object" ? snapshot.runtime : {};
-    const composer = snapshot && snapshot.composer && typeof snapshot.composer === "object" ? snapshot.composer : {};
     const threadID = firstNonEmpty(runtime.current_thread_id);
     if (!isThreadID(threadID)) {
       const fingerprint = anonymousDraftFingerprint(runtime);
@@ -7034,15 +7198,13 @@ async function pollDesktopWatchUnlocked() {
 		emitMobileDraftsStale("desktop foreground changed to a conversation");
 	}
     const messagesSignature = await threadMessagesSignature(threadID).catch(() => "");
+    if (request.signal.aborted) return;
     const transition = observeDesktopWatchForeground(desktopWatchState, threadID);
+    if (shared) updateHistoryRuntimeNotices(threadID, runtime.runtime_notices);
     const interactiveSurface = interactiveSurfaceForForeground(desktopWatchState, transition, threadID, rawInteractiveSurface);
-    const liveRun = controlsRuntimeFromDesktopSnapshot(threadID, runtime) || { status: "idle" };
-    const controlsLocked = String(liveRun.status || "").trim().toLowerCase() === "waiting_approval";
     // The watcher reads only the already-rendered composer. This keeps the
     // projection current without opening any Codex menu in the background.
-    rememberLiveControlOptions(threadID, {
-      interactiveControls: await readCodexInteractiveControls(controller),
-    });
+    rememberLiveControlOptions(threadID, { interactiveControls });
     const status = desktopWatchStatus(runtime);
     const detailSignature = desktopWatchSignature(snapshot, messagesSignature, interactiveSurface);
     const indexSignature = desktopIndexWatchSignature(snapshot, status);
@@ -7052,6 +7214,7 @@ async function pollDesktopWatchUnlocked() {
       return;
     }
     const sessionHint = await desktopWatchSessionHint(threadID, snapshot, status);
+    if (request.signal.aborted) return;
     if (transition.switched) {
       for (const subscriber of desktopWatchSubscribers.values()) {
         if (subscriber.pluginWide || subscriber.threadID === transition.previousThreadID) {
@@ -7060,8 +7223,10 @@ async function pollDesktopWatchUnlocked() {
       }
     }
     await emitDesktopTerminalRunEvents(threadID, status, detailSnapshot, sessionHint, { requireFresh: true });
+    if (request.signal.aborted) return;
     if (status === "running" || status === "waiting_approval") {
       const trackedRollout = await resolveRolloutFile(threadID);
+      if (request.signal.aborted) return;
       desktopRunFileWatchStart(threadID, trackedRollout);
     }
     for (const subscriber of desktopWatchSubscribers.values()) {
@@ -7088,7 +7253,9 @@ async function pollDesktopWatchUnlocked() {
       }
     }
   } catch (error) {
+    if (request.signal.aborted) return;
     if (error?.code === "desktop_agent_foreground") {
+      desktopWatchFailures = 0;
       desktopWatchState.consecutiveInvalidPolls = 0;
       for (const subscriber of desktopWatchSubscribers.values()) {
         const detail = subscriber.detailSnapshot;
@@ -7100,7 +7267,8 @@ async function pollDesktopWatchUnlocked() {
     }
     pollFailed = true;
     recordDesktopWatchMetric("polls_failed");
-    console.error(`[codex] desktop watcher poll failed: ${error && error.message ? error.message : String(error)}`);
+    if (shared) deferDesktopWatch(error);
+    else console.error(`[codex] desktop watcher poll failed: ${error && error.message ? error.message : String(error)}`);
     reportDesktopWatchFailure();
   } finally {
     const costMs = Date.now() - startedAt;
@@ -7108,7 +7276,7 @@ async function pollDesktopWatchUnlocked() {
     recordDesktopWatchMetric("poll_cost_ms_total", costMs);
     desktopWatchTelemetry.poll_cost_ms_max = Math.max(desktopWatchTelemetry.poll_cost_ms_max, costMs);
     logDesktopWatchTelemetry();
-    desktopWatchInFlight = false;
+    desktopWatchInFlight = null;
   }
 }
 
@@ -7122,6 +7290,10 @@ function ensureDesktopWatchRunning() {
 
 function stopDesktopWatchWhenIdle() {
   if (desktopWatchSubscribers.size !== 0 || !desktopWatchTimer) return;
+  desktopWatchInFlight?.abort();
+  resetDesktopWatchBackoff();
+  for (const timer of desktopWatchBurstTimers) clearTimeout(timer);
+  desktopWatchBurstTimers.clear();
   clearInterval(desktopWatchTimer);
   desktopWatchTimer = null;
   desktopWatchState = createDesktopWatchState();
@@ -7288,6 +7460,7 @@ async function interrupt(session) {
     throw new Error("control_target_stale: interrupt requires a resolved Codex thread id");
   }
   return runExclusiveDesktopControl(async () => {
+    setDesktopControlTarget(threadID, session?.Cwd);
     const controller = await codexDesktopController();
     await selectRequiredCodexThread(controller, threadID);
     await controller.interrupt();
@@ -7436,7 +7609,7 @@ const adapter = {
   readStatus,
   controlSession: (req) => req?.action === "desktop.bind" && req.session?.PluginID === "codex" &&
     !req.session.NativeSessionID && !req.session.NativeThreadID
-    ? bindCodexWindow(req.target) : runExclusiveDesktopControl(() => controlSession(req)),
+    ? bindCodexWindow(req.target) : runExclusiveDesktopControl(() => controlSession(req), { action: req?.action }),
   subscribe,
   subscribePlugin,
   readAgentUsage,
@@ -7448,9 +7621,31 @@ const adapter = {
   close,
 };
 
+// SDK v4 encodes every exception as adapter_error. Hub uses the structured
+// code to distinguish an unknown delivery from a failure before dispatch.
+function deliveryOutput(destination) {
+  const { Transform } = require("node:stream");
+  const output = new Transform({
+    transform(chunk, _encoding, done) {
+      if (chunk.includes('"code":"adapter_error"')) {
+        const packet = JSON.parse(chunk.toString());
+        if (packet.ok === false && packet.error?.code === "adapter_error" &&
+            packet.error.message?.startsWith("delivery_indeterminate: ")) {
+          packet.error.code = "delivery_indeterminate";
+          return done(null, JSON.stringify(packet) + "\n");
+        }
+      }
+      done(null, chunk);
+    },
+  });
+  destination.on("error", error => output.destroy(error));
+  output.pipe(destination, { end: false });
+  return output;
+}
+
 async function main() {
-  const { serve } = await import("@rokid-prism/pluginbridge-plugin-sdk");
-  await serve(adapter);
+  const { createStdioServer } = await import("@rokid-prism/pluginbridge-plugin-sdk");
+  await createStdioServer(adapter, process.stdin, deliveryOutput(process.stdout)).run();
 }
 
 if (require.main === module) {
@@ -7462,6 +7657,8 @@ if (require.main === module) {
 
 module.exports = {
   __test: {
+    adapter,
+    deliveryOutput,
     createDesktopWatchState,
     createDesktopDirectoryState,
     desktopDirectoryEntrySignature,

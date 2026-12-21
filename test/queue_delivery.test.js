@@ -196,3 +196,74 @@ test("同一窗口有多个新增 ID、正文冲突或回执已过期时不绑�
     assert.equal(receipts.project(A, later), later);
   }
 });
+
+function managedDraft() {
+  const controller = new CodexDesktopController();
+  const state = {
+    current_thread_id: "", client_thread_id: "client-new-thread:original",
+    composer_available: true, composer_text: "", composer_has_attachments: false,
+    running: false, waiting_approval: false,
+  };
+  const payload = { draftFingerprint: state.client_thread_id, text: "首条消息" };
+  const actions = [];
+  controller.hostConnection = { client: {
+    async send(method, params) {
+      assert.equal(method, "Input.dispatchMouseEvent");
+      actions.push(params.type);
+      if (params.type === "mouseReleased") throw new Error("CDP connection lost");
+    },
+  } };
+  controller.ensureReady = controller.resetComposer = () => assert.fail("不能重新导航或清空草稿");
+  controller.evaluate = async () => ({ ...state });
+  controller.focusComposer = async () => {};
+  controller.insertText = async text => { actions.push("insert"); state.composer_text = text; };
+  controller.attachLocalFile = async () => { actions.push("attach"); state.composer_has_attachments = true; };
+  controller.waitForComposerSendReady = async () => ({ submission_kind: "submit" });
+  controller.clickComposerPrimaryButton = async () => controller.clickPoint({ x: 1, y: 2 });
+  return { controller, state, payload, actions };
+}
+
+test("共享匿名草稿在聚焦后变化时保留原内容，不写入或提交", async () => {
+  for (const change of [
+    { current_thread_id: B }, { client_thread_id: "client-new-thread:other" },
+    { composer_text: "本地输入" }, { composer_has_attachments: true },
+    { composer_available: false }, { running: true }, { waiting_approval: true },
+  ]) {
+    const { controller, state, payload, actions } = managedDraft();
+    controller.focusComposer = async () => Object.assign(state, change);
+    await assert.rejects(controller.sendMessage(payload), { code: "draft_stale" });
+    assert.deepEqual(actions, []);
+  }
+});
+
+test("共享草稿缺少身份时不聚焦，上传附件后误切也不继续写入", async () => {
+  const { controller, state, payload, actions } = managedDraft();
+  controller.focusComposer = async () => actions.push("focus");
+  await assert.rejects(controller.sendMessage({ text: payload.text }), { code: "draft_stale" });
+  assert.deepEqual(actions, []);
+  controller.attachLocalFile = async () => { actions.push("attach"); state.current_thread_id = B; };
+  await assert.rejects(controller.sendMessage({ ...payload, attachments: [{ localPath: "fixture" }] }), { code: "draft_stale" });
+  assert.deepEqual(actions, ["focus", "attach"]);
+});
+
+test("首发按钮就绪后再次核对匿名草稿，拒绝提交混入的本地编辑", async () => {
+  const { controller, state, payload, actions } = managedDraft();
+  controller.waitForComposerSendReady = async () => {
+    state.composer_text += "本地编辑";
+    return { submission_kind: "submit" };
+  };
+  await assert.rejects(controller.sendMessage(payload), { code: "draft_stale" });
+  assert.deepEqual(actions, ["insert"]);
+});
+
+test("共享匿名草稿首发仅在原生点击派发后丢失回执时报告结果未知", async () => {
+  const { controller, payload, actions } = managedDraft();
+  payload.attachments = [{ localPath: "fixture" }];
+  await assert.rejects(controller.sendMessage(payload), { code: "delivery_indeterminate" });
+  assert.deepEqual(actions, ["attach", "insert", "mouseMoved", "mousePressed", "mouseReleased"]);
+  assert.equal(controller.hostConnection.submission, undefined);
+  const before = managedDraft();
+  before.controller.clickComposerPrimaryButton = async () => { throw new Error("control_target_stale"); };
+  await assert.rejects(before.controller.sendMessage(before.payload), /^Error: control_target_stale$/);
+  assert.deepEqual(before.actions, ["insert"]);
+});
