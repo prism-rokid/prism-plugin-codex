@@ -2,10 +2,10 @@ name: 桌面连接回归测试
 
 on:
   pull_request:
-    paths: ["codex_cdp.js", "test/**", "package*.json", ".github/workflows/connection-tests.yml"]
+    paths: ["codex_cdp.js", "index.js", "managed_host.js", "shared/**", "test/**", "package*.json", ".github/workflows/connection-tests.yml"]
   push:
     branches: ["main"]
-    paths: ["codex_cdp.js", "test/**", "package*.json", ".github/workflows/connection-tests.yml"]
+    paths: ["codex_cdp.js", "index.js", "managed_host.js", "shared/**", "test/**", "package*.json", ".github/workflows/connection-tests.yml"]
   workflow_dispatch:
 
 permissions:

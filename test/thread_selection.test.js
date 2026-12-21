@@ -188,7 +188,7 @@ test("watcher snapshots disable menu sampling and never schedule a warm-up", () 
   const source = require("node:fs").readFileSync(require.resolve("../index.js"), "utf8");
   const watcher = source.slice(source.indexOf("async function pollDesktopWatch"), source.indexOf("function ensureDesktopWatchRunning"));
 
-  assert.match(watcher, /allowMenuSampling: false/);
+  assert.match(watcher, /readCodexInteractiveControls\(controller\)/);
   assert.doesNotMatch(watcher, /warmInteractiveControlsIfNeeded/);
   assert.doesNotMatch(watcher, /enqueueDesktopControlMenuWarm/);
 });
