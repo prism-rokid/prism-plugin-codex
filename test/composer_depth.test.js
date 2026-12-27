@@ -83,7 +83,7 @@ function fixture(depth, mode = 'submit', queue = true, secondOwner = false, mode
     clicked = await controller.evaluate(source);
     if (!clicked) throw new Error('CDP target element not found');
   };
-  return { controller, primary, events, setModernAction, getClicked: () => clicked };
+  return { controller, primary, document, events, setModernAction, getClicked: () => clicked };
 }
 
 for (const depth of [26, 60]) {
@@ -232,4 +232,105 @@ test('long committed host trees still identify the submitted button', async () =
   assert.equal((await f.controller.waitForComposerSendReady(100)).submission_kind, 'send');
   await f.controller.clickComposerPrimaryButton('send');
   assert.equal(f.getClicked(), f.primary);
+});
+
+
+function macIdleFixture() {
+  const f = fixture(34, 'submit', false, false, true);
+  const button = f.primary.__reactFiber$fixture.memoizedProps;
+  let owner, view;
+  for (let fiber = f.primary.__reactFiber$fixture; fiber; fiber = fiber.return) {
+    if (fiber.memoizedProps.handleSubmit) owner = fiber.memoizedProps;
+    if (fiber.memoizedProps.primaryAction) view = fiber.memoizedProps;
+  }
+  delete button.blockedReasonOpenNonce;
+  Object.assign(button, { supportsMorphing: true, followUp: null, blockedReason: null,
+    onPreviewClick: undefined, fullBleedIcon: false });
+  owner.turn.transitionBlocksSubmit = false;
+  let icon = 'M9.33467 16.6663V4.93978L4.6374 9.63704 observed suffix';
+  f.primary.getAttribute = key => key === 'aria-label' ? button.ariaLabel : null;
+  f.primary.querySelector = () => ({ getAttribute: () => icon });
+  return { ...f, button, owner, view, setIcon: value => { icon = value; } };
+}
+function usePlatform(t, platform) {
+  const descriptor = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { value: platform });
+  t.after(() => Object.defineProperty(process, 'platform', descriptor));
+}
+
+test('macOS observed idle text-send is ready and keeps the existing click route in both window states', async t => {
+  usePlatform(t, 'darwin');
+  for (const hidden of [false, true]) {
+    const f = macIdleFixture();
+    f.document.hidden = hidden;
+    f.controller.send = () => assert.fail('idle-send recognition must not introduce a native dispatch path');
+    f.controller.clickRootMenuTrigger = () => assert.fail('send must not use the root-menu shortcut');
+    assert.equal((await f.controller.waitForComposerSendReady(100)).submission_kind, 'send');
+    await f.controller.clickComposerPrimaryButton('send');
+    assert.equal(f.getClicked(), f.primary);
+  }
+});
+
+for (const platform of ['win32', 'linux']) {
+  test(`${platform} does not accept the new macOS idle-send contract`, async t => {
+    usePlatform(t, platform);
+    const f = macIdleFixture();
+    await assert.rejects(f.controller.clickComposerPrimaryButton('send'), /queue_unavailable|control_target_stale/);
+    assert.equal(f.getClicked(), undefined);
+  });
+}
+
+test('macOS idle-send refuses incompatible button states and incomplete observed contracts', async t => {
+  usePlatform(t, 'darwin');
+  const mutations = {
+    runningQueue: f => { f.owner.turn.serverInProgress = true; f.owner.followUpAction = 'queue'; },
+    runningSteer: f => { f.owner.turn.serverInProgress = true; f.owner.followUpAction = 'steer'; },
+    stopCallback: f => { f.button.onClick = f.owner.onStop; },
+    preview: f => { f.button.onPreviewClick = () => {}; },
+    unnamed: f => { f.button.ariaLabel = ''; },
+    emptyTurn: f => { f.owner.turn.hasMessageContent = false; },
+    transitionBlocked: f => { f.owner.turn.transitionBlocksSubmit = true; },
+    unknownTransition: f => { delete f.owner.turn.transitionBlocksSubmit; },
+    stopping: f => { f.owner.isStopping = true; },
+    resuming: f => { f.owner.isResumePending = true; },
+    followUp: f => { f.button.followUp = 'queue'; },
+    noMorphing: f => { f.button.supportsMorphing = false; },
+    disabledOwner: f => { f.owner.submitDisabled = true; },
+    blockedButton: f => { f.button.blockedReason = 'blocked'; },
+    loadingButton: f => { f.button.isLoading = true; },
+    disabledDOM: f => { f.primary.disabled = true; },
+    disabledView: f => { f.view.isInteractionBlocked = true; },
+    disabledInteractions: f => { f.owner.interactionsEnabled = false; },
+    differentLabel: f => { f.primary.getAttribute = () => 'another action'; },
+    differentIcon: f => { f.setIcon('dictation or resume icon'); },
+    missingIcon: f => { f.primary.querySelector = () => null; },
+  };
+  for (const key of ['followUp', 'blockedReason', 'onPreviewClick', 'fullBleedIcon']) {
+    mutations['missing_' + key] = f => { delete f.button[key]; };
+  }
+  for (const [name, mutate] of Object.entries(mutations)) {
+    const f = macIdleFixture(); mutate(f);
+    await assert.rejects(f.controller.clickComposerPrimaryButton('send'), /queue_unavailable|control_target_stale/, name);
+    assert.equal(f.getClicked(), undefined, name);
+  }
+});
+
+test('macOS idle-send rejects duplicate eligible buttons and stale actions at click time', async t => {
+  usePlatform(t, 'darwin');
+  const ambiguous = macIdleFixture();
+  const composer = ambiguous.document.querySelectorAll('[data-codex-composer]')[0];
+  const query = composer.querySelectorAll;
+  composer.querySelectorAll = selector => selector === 'button, [role="button"]'
+    ? [...query(selector), { ...ambiguous.primary }] : query(selector);
+  await assert.rejects(ambiguous.controller.clickComposerPrimaryButton('send'), /control_target_stale/);
+  assert.equal(ambiguous.getClicked(), undefined);
+  const stale = macIdleFixture();
+  const evaluate = stale.controller.evaluate;
+  stale.controller.evaluate = source => {
+    const result = evaluate(source);
+    if (source.startsWith('Boolean(')) stale.setIcon('changed to another action');
+    return result;
+  };
+  await assert.rejects(stale.controller.clickComposerPrimaryButton('send'), /CDP target element not found/);
+  assert.equal(stale.getClicked(), null);
 });

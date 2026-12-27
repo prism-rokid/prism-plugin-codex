@@ -5338,7 +5338,7 @@ async function selectCodexConversation(threadID = "") {
     const controller = await codexDesktopController();
     const alreadySelected = await controller.isThreadSelected(threadID);
     scope.signal?.throwIfAborted();
-    const selectResult = await controller.selectThread(threadID, cwd);
+    const selectResult = await controller.selectThread(threadID, cwd, { explicitSelection: true });
     // selectThread reports that a native switch was dispatched (a sidebar row
     // click on Windows, the protocol deep link elsewhere). The only meaningful
     // success condition for a remote control is that the Codex workspace has

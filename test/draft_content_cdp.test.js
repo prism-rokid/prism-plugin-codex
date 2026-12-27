@@ -62,3 +62,65 @@ test('an editor without readable text fails closed', () => {
   assert.equal(state.composer_text, null);
   assert.equal(state.composer_available, false);
 });
+
+function readSuggestedDraft({ platform = 'darwin', extraText = '', extraElement = false,
+  extraParagraph = false, knownEditor = true, knownWidget = true, value,
+  attachments = false } = {}) {
+  const layout = { getBoundingClientRect: () => ({ width: 100, height: 30 }),
+    getAttribute: () => null, closest: () => null, querySelectorAll: () => [] };
+  const suggestion = { textContent: 'A suggested follow-up' };
+  const paragraph = { children: [suggestion,
+    { matches: selector => selector.includes('img.ProseMirror-separator') },
+    { matches: selector => selector.includes('br.ProseMirror-trailingBreak') }] };
+  suggestion.parentElement = paragraph;
+  if (extraElement) paragraph.children.push({ matches: () => false });
+  const editor = { ...layout, value,
+    innerText: suggestion.textContent + extraText, textContent: suggestion.textContent + extraText,
+    children: extraParagraph ? [paragraph, {}] : [paragraph],
+    matches: selector => selector === '[data-codex-composer][contenteditable="true"]' ? knownEditor : true,
+    querySelector: selector => {
+      assert.equal(selector, ':scope > p[data-empty-paragraph="true"] > span.ProseMirror-widget[data-cumberbatch][inert][aria-hidden="true"][contenteditable="false"]');
+      return knownWidget ? suggestion : null;
+    },
+  };
+  const document = { querySelectorAll: selector => selector === '.composer-attachment-surface'
+    ? (attachments ? [{ ...layout, innerText: 'attachment.png', classList: { contains: () => true } }] : []) : [editor] };
+  const descriptor = Object.getOwnPropertyDescriptor(process, 'platform');
+  let source;
+  try {
+    Object.defineProperty(process, 'platform', { value: platform });
+    source = __test.composerDraftContentStateSource();
+  } finally {
+    Object.defineProperty(process, 'platform', descriptor);
+  }
+  return vm.runInNewContext(`(() => { ${source} return prismComposerDraftContentState(); })()`, { document });
+}
+
+test('macOS treats the exact inert inline suggestion and native separator nodes as empty', () => {
+  const state = readSuggestedDraft();
+  assert.equal(state.composer_text, '');
+  assert.equal(state.composer_available, true);
+  assert.equal(state.composer_has_attachments, false);
+  assert.equal(readSuggestedDraft({ attachments: true }).composer_has_attachments, true);
+});
+
+test('macOS never hides text mixed with a suggestion or extra editor elements', () => {
+  for (const options of [{ extraText: ' unsent work' }, { extraElement: true }, { extraParagraph: true }]) {
+    const state = readSuggestedDraft(options);
+    assert.ok(state.composer_text, JSON.stringify(options));
+    assert.equal(state.composer_available, true);
+  }
+  assert.equal(readSuggestedDraft({ value: 'native value' }).composer_text, 'native value');
+});
+
+test('unknown editor or widget structure keeps suggestion-like text protected', () => {
+  for (const options of [{ knownEditor: false }, { knownWidget: false }]) {
+    assert.equal(readSuggestedDraft(options).composer_text, 'A suggested follow-up');
+  }
+});
+
+test('other platforms preserve their existing suggestion-like draft text', () => {
+  for (const platform of ['win32', 'linux']) {
+    assert.equal(readSuggestedDraft({ platform }).composer_text, 'A suggested follow-up');
+  }
+});

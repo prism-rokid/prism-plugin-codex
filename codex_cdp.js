@@ -6,7 +6,7 @@ const path = require("path");
 const crypto = require("crypto");
 const { spawn, execFile, execFileSync } = require("child_process");
 const { promisify } = require("util");
-const { readSharedWindowLease, codexNavigation, loopbackOrigin } = require("./shared/desktop-host.cjs");
+const { readSharedWindowLease, codexNavigation, navigationExpression, loopbackOrigin } = require("./shared/desktop-host.cjs");
 
 const managed = require("./managed_host");
 
@@ -69,13 +69,57 @@ const SHARED_SWITCH_FAILURES = new Set([
   "codex_thread_ambiguous", "codex_thread_disabled", "codex_previous_thread_unavailable",
 ]);
 
+// A suggested follow-up is rendered inside the otherwise empty editor.
+// Only ignore that exact, inert widget when it accounts for ALL text.
+function emptySuggestionExpression(editor) {
+  if (process.platform !== "darwin") return "false";
+  return `((editor) => {
+    if (!editor?.matches?.('[data-codex-composer][contenteditable="true"]') || editor.children?.length !== 1) return false;
+    const suggestion = editor.querySelector(':scope > p[data-empty-paragraph="true"] > span.ProseMirror-widget[data-cumberbatch][inert][aria-hidden="true"][contenteditable="false"]');
+    if (!suggestion || !suggestion.textContent || editor.textContent !== suggestion.textContent) return false;
+    return [...suggestion.parentElement.children].every(child =>
+      child === suggestion || child.matches('img.ProseMirror-separator, br.ProseMirror-trailingBreak'));
+  })(${editor})`;
+}
+
+// Desktop 26.1218 keeps a local client alias on the row after submission.
+// Only an explicit selection between two verified local Codex conversations
+// may leave a running turn in the background. Keep all shared-host guards.
+function localCodexSelection(threadID, from) {
+  const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+  if (process.platform !== "darwin" || !uuid.test(from) || !uuid.test(threadID) || from === threadID) return "null";
+  return navigationExpression(threadID, `
+    const source = ${JSON.stringify(from)};
+    if (${foregroundThreadIdExpression()} !== source) return 'desktop_busy';
+    if (nodes('[role="dialog"], [role="menu"], [aria-modal="true"]').length) return 'desktop_busy';
+    const rows = nodes('[data-app-action-sidebar-thread-row]');
+    const alias = el => el.getAttribute('data-app-action-sidebar-thread-id') || '';
+    const native = el => el.getAttribute('data-sidebar-archive-thread-id');
+    const local = el => el.getAttribute('data-app-action-sidebar-thread-host-id') === 'local'
+      && el.getAttribute('data-app-action-sidebar-thread-kind') === 'local'
+      && /^local:client-new-thread:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(alias(el));
+    const selected = rows.filter(el => el.getAttribute('data-app-action-sidebar-thread-selected') === 'true');
+    if (!selected.length || !selected.every(el => local(el) && native(el) === source)) return null;
+    const matches = rows.filter(el => native(el) === identity);
+    if (!matches.length) return null;
+    if (!matches.every(local) || new Set(matches.map(alias)).size !== 1
+      || rows.some(el => alias(el) === alias(matches[0]) && native(el) !== identity)) return 'codex_thread_ambiguous';
+    const target = matches.find(el => !el.disabled && el.getAttribute('aria-disabled') !== 'true');
+    if (!target) return 'codex_thread_disabled';
+    target.click();
+    return identity;
+  `);
+}
+
 // Run the draft check and the sidebar navigation in the same renderer turn.
-// Only recovery of Hub's managed workspace needs this additional guard.
-function managedNavigation(threadID) {
+function managedNavigation(threadID, from = "") {
   return `(() => {
     const visible = el => el.getClientRects().length && !el.closest('[inert],[hidden],[aria-hidden="true"]');
     const editors = document.querySelectorAll('[contenteditable="true"], [contenteditable="plaintext-only"], textarea');
-    if ([...editors].some(el => visible(el) && (el.value ?? el.innerText ?? el.textContent ?? '').trim())) return 'desktop_draft';
+    if ([...editors].some(el => visible(el) && (el.value ?? el.innerText ?? el.textContent ?? '').trim()
+      && !${emptySuggestionExpression("el")})) return 'desktop_draft';
+    const selection = ${localCodexSelection(threadID, from)};
+    if (selection) return selection;
     // Some desktop versions expose only a localized Stop button.
     const buttons = document.querySelectorAll('[data-codex-composer-root] button, [data-thread-scroll-footer] button');
     if ([...buttons].some(el => visible(el) && /^(stop( generating| response| streaming| running| codex)?|停止(生成|运行|响应|回复)?|中断)($|\\s|[（(])/i
@@ -351,6 +395,53 @@ function intelligenceTriggerElementExpression() {
   })()`;
 }
 
+// The hidden-window shortcut is restricted to the two verified menu roots.
+function hiddenRootMenuClickExpression(kind, key, validate = false) {
+  const selector = kind === "permission"
+    ? '[data-composer-navigation-target="permissions"]'
+    : '[data-codex-intelligence-trigger="true"], [data-composer-navigation-target="reasoning"][data-selected-reasoning-effort]';
+  return `(() => {
+    const key = ${JSON.stringify(key)};
+    const previous = window[key];
+    delete window[key];
+    const visible = (el) => {
+      const rect = el && el.getBoundingClientRect();
+      return Boolean(rect && rect.width > 0 && rect.height > 0
+        && !el.closest('[inert],[hidden],[aria-hidden="true"]'));
+    };
+    if (document.hidden !== true || document.visibilityState !== 'hidden') return null;
+    const roots = [...document.querySelectorAll('[data-codex-composer-root]')].filter(visible);
+    const targets = [...document.querySelectorAll(${JSON.stringify(selector)})].filter(visible);
+    if (roots.length !== 1 || targets.length !== 1) return null;
+    const root = roots[0], target = targets[0];
+    if (!root.contains(target) || !target.isConnected || target.disabled
+      || target.getAttribute('aria-disabled') === 'true'
+      || target.closest('[disabled],[aria-disabled="true"]')
+      || target.closest('[role="menu"],[role="listbox"]')) return null;
+    const markers = [...document.querySelectorAll('[data-above-composer-conversation-id]')]
+      .filter(marker => visible(marker.parentElement));
+    if (markers.length > 1) return null;
+    const marker = markers[0] || null;
+    const threadID = marker ? marker.getAttribute('data-above-composer-conversation-id') : '';
+    if (!threadID) return previous ? null : { useOrdinaryClick: true };
+    const rect = target.getBoundingClientRect();
+    const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+    if (![rect.left, rect.top, rect.width, rect.height, x, y].every(Number.isFinite)
+      || x < 0 || y < 0 || x >= window.innerWidth || y >= window.innerHeight
+      || !target.contains(document.elementFromPoint(x, y))) return null;
+    const state = { target, root, marker, threadID, href: location.href,
+      left: rect.left, top: rect.top, width: rect.width, height: rect.height,
+      viewportWidth: window.innerWidth, viewportHeight: window.innerHeight };
+    if (${validate ? "true" : "false"}) {
+      if (!previous || Date.now() - previous.createdAt > 2000
+        || !Object.keys(state).every(name => state[name] === previous[name])) return null;
+    } else {
+      window[key] = { ...state, createdAt: Date.now() };
+    }
+    return { x, y };
+  })()`;
+}
+
 function composerEditableElementExpression() {
   return `(() => {
     const visible = (element) => {
@@ -417,6 +508,7 @@ function composerDraftContentStateSource() {
       const attachments = prismComposerAttachmentState();
       const text = !editor ? null
         : typeof editor.value === 'string' ? editor.value
+        : ${emptySuggestionExpression("editor")} ? ''
         : typeof editor.innerText === 'string' ? editor.innerText
         : typeof editor.textContent === 'string' ? editor.textContent : null;
       return {
@@ -582,7 +674,7 @@ function composerPrimaryActionFactsSource() {
           (props.supportsMorphing === true && Object.prototype.hasOwnProperty.call(props, 'blockedReasonOpenNonce') &&
             Object.prototype.hasOwnProperty.call(props, 'onPreviewClick'))
         );
-      const modernAction = (button, view, owner) => {
+      const modernAction = (button, view, owner, element) => {
         const turn = owner?.turn;
         if (!view || !turn || typeof turn.serverInProgress !== 'boolean'
           || typeof turn.hasMessageContent !== 'boolean'
@@ -592,7 +684,16 @@ function composerPrimaryActionFactsSource() {
         // 新版的发送、排队和引导共用按钮组件。停止沿用原生回调身份；
         // 恢复、语音和听写也用相似按钮，但没有文本提交专用的属性。
         const stop = button.onClick === owner.onStop;
-        const submit = Object.prototype.hasOwnProperty.call(button, 'blockedReasonOpenNonce');
+        // macOS Desktop 26.1218 removed blockedReasonOpenNonce. Only
+        // accept the observed idle text-send control, never queue or steer.
+        const idleSubmit = ${process.platform === "darwin"} && !stop && !turn.serverInProgress
+          && turn.hasMessageContent && turn.transitionBlocksSubmit === false
+          && owner.isStopping !== true && owner.isResumePending !== true
+          && button.supportsMorphing === true && button.followUp == null && button.onPreviewClick === undefined
+          && ['followUp', 'blockedReason', 'onPreviewClick', 'fullBleedIcon'].every(k => Object.hasOwn(button, k))
+          && button.ariaLabel.trim() && element.getAttribute('aria-label') === button.ariaLabel
+          && element.querySelector?.('svg path')?.getAttribute('d')?.startsWith('M9.33467 16.6663V4.93978L4.6374 9.63704');
+        const submit = Object.prototype.hasOwnProperty.call(button, 'blockedReasonOpenNonce') || idleSubmit;
         if (stop && submit) return null;
         return {
           mode: stop ? 'stop' : submit ? 'submit' : 'other',
@@ -639,7 +740,7 @@ function composerPrimaryActionFactsSource() {
         }
         if (!button) return null;
         if (view) {
-          if (owner) return modernAction(button, view, owner);
+          if (owner) return modernAction(button, view, owner, element);
           // 部分桌面 Composer 直接渲染 key=send、type=submit 的原生主按钮，
           // 该路径没有旧版 handleSubmit owner。发送、停止和听写仍按各自的标记区分。
           if (view.primaryAction?.key !== 'send' || button.type !== 'submit'
@@ -2642,8 +2743,8 @@ class CodexDesktopController extends CdpPageClient {
     return this;
   }
 
-  async navigateSharedThread(threadID) {
-    const expression = this.hostConnection ? managedNavigation(threadID) : codexNavigation(threadID);
+  async navigateSharedThread(threadID, from = "") {
+    const expression = this.hostConnection ? managedNavigation(threadID, from) : codexNavigation(threadID);
     const result = await this.evaluate(expression);
     if (result !== "sidebar_opening") return result;
     await sleep(200);
@@ -3201,7 +3302,8 @@ class CodexDesktopController extends CdpPageClient {
       // Never send Select All / Backspace or remove cards from that editor.
       const empty = await this.evaluate(foregroundScopedExpression(`(() => {
         const editor = ${composerEditableElementExpression()};
-        if (!editor || (editor.value ?? editor.innerText ?? editor.textContent ?? '').trim()) return false;
+        if (!editor || ((editor.value ?? editor.innerText ?? editor.textContent ?? '').trim()
+          && !${emptySuggestionExpression("editor")})) return false;
         return ![...document.querySelectorAll('.composer-attachment-surface')].some(el =>
           el.getClientRects().length && !el.closest('[inert],[hidden],[aria-hidden="true"]'));
       })()`, threadID));
@@ -3329,6 +3431,24 @@ class CodexDesktopController extends CdpPageClient {
         }
         if (!fiber) return '';
         ${projectDataSearchSource()}
+        // macOS Desktop 26.1218 exposes the anonymous draft through the
+        // new-thread owner. Its ID survives typing, unlike a DOM node.
+        if (${process.platform === "darwin"}) {
+          const ids = new Set();
+          for (let node = fiber, i = 0; node && i < 96; node = node.return, i++) {
+            const props = node.memoizedProps;
+            if (!props || typeof props !== 'object') continue;
+            try {
+              const field = key => Object.getOwnPropertyDescriptor(props, key)?.value;
+              if (typeof field('onPendingThreadCreated') !== 'function'
+                || typeof field('onLocalConversationCreated') !== 'function') continue;
+              const id = field('browserConversationId');
+              if (typeof id !== 'string' || !/^client-new-thread:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) return '';
+              ids.add(id);
+            } catch { return ''; }
+          }
+          if (ids.size) return ids.size === 1 ? [...ids][0] : '';
+        }
         const findClientThreadID = (value) => findOwnData(value, (descriptors) => {
           const id = descriptors.clientThreadId?.value;
           return typeof id === 'string' ? id.trim() : '';
@@ -3713,7 +3833,7 @@ class CodexDesktopController extends CdpPageClient {
     return normalizedProjectId;
   }
 
-  async ensureProjectExpanded(projectId) {
+  async ensureProjectExpanded(projectId, { forCreation = false } = {}) {
     const normalized = String(projectId || "").trim();
     if (!normalized) {
       return { expanded: false, reason: "project_id_missing" };
@@ -3743,7 +3863,9 @@ class CodexDesktopController extends CdpPageClient {
       const row = document.querySelector('[data-app-action-sidebar-project-id=${JSON.stringify(normalized)}]');
       if (!row) return null;
       if (row.getAttribute('data-app-action-sidebar-project-collapsed') !== 'true') return null;
-      return row.querySelector('button[aria-expanded]');
+      // Recent macOS project rows expose aria-expanded on the actions
+      // popup. Opening that popup would cover the new-chat button.
+      return row.querySelector('button[aria-expanded]${forCreation && process.platform === "darwin" ? ":not([aria-haspopup])" : ""}');
     })()`;
     const needsExpand = await this.evaluate(visibleElementScript(expandScript)).catch(() => false);
     if (needsExpand) {
@@ -3756,13 +3878,13 @@ class CodexDesktopController extends CdpPageClient {
   // Clicking the sidebar row keeps the workspace mounted (composer, model and
   // approval controls), unlike the protocol deep link which activates the app
   // through the OS handler and can leave the workspace without its composer.
-  async clickSidebarThreadRow(threadId) {
+  async clickSidebarThreadRow(threadId, from = "") {
     const normalized = String(threadId || "").trim();
     if (!normalized) {
       return false;
     }
     if (this.hostConnection) {
-      const selected = await this.navigateSharedThread(normalized);
+      const selected = await this.navigateSharedThread(normalized, from);
       if (selected === "codex_thread_not_visible") return false;
       if (SHARED_SWITCH_FAILURES.has(selected)) throw managed.failure(selected);
       return selected === normalized || selected?.endsWith(":" + normalized);
@@ -3787,7 +3909,7 @@ class CodexDesktopController extends CdpPageClient {
     return true;
   }
 
-  async selectThread(threadId, cwd = "") {
+  async selectThread(threadId, cwd = "", { explicitSelection = false } = {}) {
     const normalized = String(threadId || "").trim();
     if (!normalized) {
       throw new Error("Codex thread id required");
@@ -3804,8 +3926,10 @@ class CodexDesktopController extends CdpPageClient {
     managed.check(context);
     const shared = Boolean(context?.connection || this.hostConnection);
     const requireWindowScopedSelect = shared || process.platform === "win32" || Boolean(this.pageTarget && legacyLease());
+    const from = explicitSelection && this.hostConnection && process.platform === "darwin"
+      ? await this.currentThreadId() : "";
     const clickRow = () => {
-      const pending = this.clickSidebarThreadRow(normalized);
+      const pending = this.clickSidebarThreadRow(normalized, from);
       return shared ? pending : pending.catch(() => false);
     };
     let clicked = requireWindowScopedSelect && await clickRow();
@@ -3970,7 +4094,7 @@ class CodexDesktopController extends CdpPageClient {
     await this.ensureReady();
     const projectId = await this.projectIdForCwd(normalized);
     const rowScript = `(() => document.querySelector('[data-app-action-sidebar-project-id=${JSON.stringify(projectId)}]'))()`;
-    const expansion = await this.ensureProjectExpanded(projectId);
+    const expansion = await this.ensureProjectExpanded(projectId, { forCreation: true });
     if (!expansion || expansion.expanded !== true) {
       throw new Error(`codex_project_row_not_visible: ${projectId}`);
     }
@@ -3997,8 +4121,15 @@ class CodexDesktopController extends CdpPageClient {
         for (let fiber = fiberFor(element), depth = 0; fiber && depth < 18; fiber = fiber.return, depth += 1) {
           const props = fiber.memoizedProps;
           if (!props || typeof props !== 'object') continue;
-          projectMatched ||= hasExactProject(props);
+          const exact = hasExactProject(props);
+          projectMatched ||= exact;
           startActionMatched ||= props.canStartNewThread === true && typeof props.onStartNewThread === 'function';
+          // Desktop 26.1218 on macOS replaced the boolean with a nullable
+          // reason. Match the exact project's own label, never a translation.
+          if (${process.platform === "darwin"} && exact && typeof props.onStartNewThread === 'function'
+            && !Object.hasOwn(props, 'canStartNewThread') && props.newThreadDisabledReason === null
+            && typeof props.newThreadLabel === 'string' && props.newThreadLabel.trim()
+            && props.newThreadLabel === element.getAttribute('aria-label')) return true;
         }
         return projectMatched && startActionMatched;
       };
@@ -4036,11 +4167,44 @@ class CodexDesktopController extends CdpPageClient {
     })()`, timeoutMs, 100);
   }
 
+  async clickRootMenuTrigger(kind, script) {
+    if (process.platform !== "darwin" || await this.evaluate("document.hidden") !== true) {
+      await this.clickElement(script);
+      return false;
+    }
+    if (!["permission", "intelligence"].includes(kind) || this.hiddenRootMenuClickPending) {
+      throw new Error("control_target_stale: root menu click unavailable");
+    }
+    this.hiddenRootMenuClickPending = true;
+    try {
+      const host = this.hostConnection, socket = this.ws, page = this.pageTarget;
+      const key = "__prismRootMenuClick_" + crypto.randomUUID();
+      const point = await this.evaluate(hiddenRootMenuClickExpression(kind, key));
+      if (!point) throw new Error("control_target_stale: root menu target unavailable");
+      if (point.useOrdinaryClick) {
+        await this.clickElement(script);
+        return false;
+      }
+      const current = await this.evaluate(hiddenRootMenuClickExpression(kind, key, true));
+      if (!current || current.x !== point.x || current.y !== point.y
+        || this.hostConnection !== host || this.ws !== socket || this.pageTarget !== page) {
+        throw new Error("control_target_stale: root menu target changed");
+      }
+      // Use the guarded transport; never replay a dispatched press on failure.
+      for (const type of ["mousePressed", "mouseReleased"]) {
+        await this.send("Input.dispatchMouseEvent", { type, x: point.x, y: point.y, button: "left", clickCount: 1 });
+      }
+      return true;
+    } finally {
+      this.hiddenRootMenuClickPending = false;
+    }
+  }
+
   async openPermissionMenu() {
     await this.ensureReady();
     await this.closeVisibleMenus();
     const script = `(() => ${visibleDesktopElementExpression('[data-composer-navigation-target="permissions"]')})()`;
-    await this.clickElement(script);
+    await this.clickRootMenuTrigger("permission", script);
     await this.waitFor(`(${visiblePermissionMenuRowsExpression()}).length > 0`, DEFAULT_ACTION_TIMEOUT_MS);
   }
 
@@ -4050,7 +4214,7 @@ class CodexDesktopController extends CdpPageClient {
     let lastError = null;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       await this.closeVisibleMenus();
-      await this.clickElement(script);
+      const dispatchedHiddenClick = await this.clickRootMenuTrigger("intelligence", script);
       try {
         await this.waitFor(`(() => {
           const trigger = ${intelligenceTriggerElementExpression()};
@@ -4065,6 +4229,7 @@ class CodexDesktopController extends CdpPageClient {
         })()`, DEFAULT_ACTION_TIMEOUT_MS, 100);
         return;
       } catch (err) {
+        if (dispatchedHiddenClick) throw err;
         lastError = err;
         await sleep(180);
       }
@@ -5088,6 +5253,7 @@ module.exports = {
   diagnoseCodexMainPage,
   selectCodexMainPageTarget,
   __test: {
+    hiddenRootMenuClickExpression,
     goalPlanDOMHelpersSource,
     goalComposerSubmitElementExpression,
     conversationHeaderEntryOptionID,
