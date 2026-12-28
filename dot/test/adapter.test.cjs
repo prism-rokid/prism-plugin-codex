@@ -548,3 +548,58 @@ test("published SDK transport sends typed indeterminate errors and compatible v4
   assert.equal(packets.find((packet) => packet.id === "status").payload.interruptible, false);
   assert.equal(packets.find((packet) => packet.id === "send").error.code, "delivery_indeterminate");
 });
+
+test("Dot confirms a single escaped user row and projects only that receipt back to the original text", async () => {
+  const original = "查询 hw.model ~ 22~23\nhttps://example.com 和 C:\\temp\\file";
+  const escaped = "查询 hw\\.model \\~ 22\\~23\nhttps\\://example.com 和 C:\\temp\\file";
+  const before = state({ messages: [row("old", escaped)] });
+  let clicks = 0;
+  const f = fixture(before, { async send(scope, text, markSubmitted) {
+    clicks++;
+    markSubmitted(before);
+    f.set(state({ messages: [...before.messages, row("new", escaped), reply("answer", escaped, { replyTo: "new" })] }));
+  } });
+  const message = { PrismMessageID: "p-escaped", Text: original };
+  const receipt = await f.adapter.send(f.session, message);
+  assert.equal(receipt.NativeMessageID, "new");
+  assert.equal((await f.adapter.send(f.session, message)).NativeMessageID, "new");
+  assert.equal(clicks, 1);
+  assert.equal((await f.adapter.verifyVisibility(f.session, original)).Visible, true);
+  const history = () => yieldAll(f.adapter.readHistoryStream(f.session, { limit: 2 }));
+  const events = await history();
+  assert.deepEqual(events[0].turn.messages.map(m => m.Content), [original, escaped]);
+  assert.equal(events[1].turn.messages[0].Content, escaped);
+  f.set(state({ messages: [row("new", "edited\\.text")] }));
+  assert.equal((await history())[0].turn.messages[0].Content, "edited\\.text");
+});
+
+test("Dot rejects unrelated, ambiguous, unconfirmed, truncated and non-user candidates", async () => {
+  for (const rows of [
+    [row("new", "hw.model extra")], [row("new", "hw\\\\.model")],
+    [row("a", "hw\\.model"), row("b", "another")],
+    [row("wrong", "hw.model", { confirmed: false })],
+    [row("cut", "hw.model", { truncated: true })],
+    [row("not-user", "hw.model", { role: "assistant", dot: true })],
+    [row("not-self", "hw.model", { self: false })],
+  ]) {
+    const f = fixture(state(), { async send(scope, text, markSubmitted) {
+      markSubmitted(state());
+      f.set(state({ messages: [...state().messages, ...rows] }));
+    } });
+    await assert.rejects(f.adapter.send(f.session, { PrismMessageID: "p", Text: "hw.model" }), { code: "delivery_indeterminate" });
+  }
+});
+
+test("Dot never decodes a user's intentional escapes when the stored text matches exactly", async () => {
+  const text = "hw\\.model \\~ ^a\\s+ C:\\tmp";
+  const f = fixture();
+  await f.adapter.send(f.session, { PrismMessageID: "literal", Text: text });
+  const events = await yieldAll(f.adapter.readHistoryStream(f.session, { limit: 1 }));
+  assert.equal(events[0].turn.messages[0].Content, text);
+  const wrong = fixture(state(), { async send(scope, txt, markSubmitted) {
+    markSubmitted(state());
+    wrong.set(state({ messages: [...state().messages, row("wrong", "hw.model")] }));
+  } });
+  await assert.rejects(wrong.adapter.send(wrong.session, { PrismMessageID: "user-slash", Text: "hw\\.model" }),
+    { code: "delivery_indeterminate" });
+});

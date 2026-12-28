@@ -2,6 +2,7 @@
 
 const { setTimeout: delay } = require("node:timers/promises");
 const { expression } = require("./surface.cjs");
+const { randomUUID } = require("node:crypto");
 
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const SEND_ACTIONS = new Set(["fill", "preflight", "send"]);
@@ -211,12 +212,13 @@ function createDesktopBackend({ CdpPageClient, PluginAdapterError, readDotWindow
         assertReady(state);
         if (state.typing) throw fail("dot_send_unavailable", "Dot is still replying.");
         if (!state.canSend) throw fail("dot_send_unavailable", "The Dot editor could not be identified.");
-        const draft = await call("fill", { text });
+        const draft = await call("fill", { text, plainKey: "prism-dot-" + randomUUID() });
+        const input = { text, plainKey: draft.plainKey };
         let submitted = false;
         try {
           for (let attempt = 0; ; attempt++) {
             try {
-              await call("preflight", { text });
+              await call("preflight", input);
               break;
             } catch (error) {
               if (error.stage !== "send_button_unavailable" || attempt >= 4) throw error;
@@ -225,9 +227,9 @@ function createDesktopBackend({ CdpPageClient, PluginAdapterError, readDotWindow
           }
           markSubmitted(state);
           submitted = true;
-          await call("send", { text });
+          await call("send", input);
         } finally {
-          if (!submitted || draft.previousDraft.trim()) {
+          if (draft.plainKey || !submitted || draft.previousDraft.trim()) {
             for (let attempt = 0; attempt < 8; attempt++) {
               if (attempt) await delay(100);
               const result = await call("restore_draft", { ...draft, submitted }).catch(() => "unavailable");

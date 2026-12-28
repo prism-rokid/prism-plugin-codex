@@ -204,8 +204,53 @@ function dotSurface(command, expected = {}, input = {}) {
       return document.execCommand("insertText", false, text) || { stage: "insertion_rejected" };
     }
 
+    // Only a verified, empty Dot editor can enter plain mode. Use an
+    // editor-local handle so a remount or a foreground switch cannot submit
+    // a different document. A dropped CDP connection must restore the mode.
+    function fillPlain(previousDraft) {
+      if (!input.plainKey || norm(previousDraft)) return null;
+      // ProseMirror creates the editable below the React host. Accept only
+      // a controller whose current view actually owns this bound editor.
+      let controller;
+      for (let element = editor; element && !controller; element = element.parentElement) {
+        controller = lineage(element).map(({ props }) => own(props, "composerController"))
+          .find((candidate) => candidate?.view?.dom === editor);
+      }
+      if (!controller || controller.plainTextMode !== false || controller.persistedTextFormat !== "markdown" ||
+          typeof controller.setPlainTextMode !== "function" || typeof controller.getPersistedText !== "function" ||
+          typeof controller.getPlainText !== "function" || typeof controller.setText !== "function") return null;
+      const { view } = controller;
+      if (view.isDestroyed || norm(controller.getPlainText())) return { stage: "draft_mismatch" };
+      editor.focus({ preventScroll: true });
+      if (!focused()) return { stage: "editor_not_focused" };
+      const key = input.plainKey;
+      const restore = () => {
+        clearTimeout(timer);
+        delete editor[key];
+        if (!view.isDestroyed && controller.view === view && controller.plainTextMode) controller.setPlainTextMode(false);
+      };
+      const timer = setTimeout(restore, 15000);
+      try {
+        controller.setPlainTextMode(true);
+        controller.setText(input.text);
+        const doc = view.state.doc;
+        editor[key] = { restore, matches: (text) =>
+          !view.isDestroyed && controller.view === view && view.state.doc === doc &&
+          controller.persistedTextFormat === "plain" &&
+          norm(controller.getPersistedText(doc, { submitted: true })) === norm(text) };
+        return { previousDraft, writtenDraft: readDraft(), plainKey: key };
+      } catch (error) {
+        restore();
+        throw error;
+      }
+    }
+
     const draft = readDraft();
     if (command === "restore_draft") {
+      if (input.plainKey) {
+        if (input.submitted && norm(draft) && draft === input.writtenDraft) return "pending";
+        editor[input.plainKey]?.restore();
+      }
       if (draft === input.previousDraft) return "restored";
       // Once submission was attempted, wait for the composer to clear before
       // restoring. Any unrelated edit takes precedence over the saved draft.
@@ -216,10 +261,13 @@ function dotSurface(command, expected = {}, input = {}) {
     if (typing) return { stage: "reply_in_progress" };
     if (hasAttachments()) return { stage: "draft_attachments" };
     if (command === "fill") {
-      const result = writeDraft(input.text, Boolean(norm(draft)));
+      const plain = fillPlain(draft);
+      if (plain) return plain;
+      const result = writeDraft(input.text, Boolean(draft));
       return result === true ? { previousDraft: draft, writtenDraft: readDraft() } : result;
     }
-    if (norm(draft) !== norm(input.text)) return { stage: "draft_mismatch" };
+    const matches = input.plainKey ? editor[input.plainKey]?.matches(input.text) : norm(draft) === norm(input.text);
+    if (!matches) return { stage: "draft_mismatch" };
     const button = sendButton();
     if (!button) return { stage: "send_button_unavailable" };
     if (command === "preflight") return true;
@@ -271,8 +319,9 @@ function dotSurface(command, expected = {}, input = {}) {
     if (!roles.has(role) || own(native, "deletedAt")) continue;
     const delivery = own(messageOwner.props, "deliveryState") ?? own(native, "deliveryState");
     const sender = str(own(native, "senderAeonId"));
+    const text = str(own(native, "text") || own(native, "preview"));
     messages.push({
-      id, role, text: str(own(native, "text") || own(native, "preview")).slice(0, 32000),
+      id, role, text: text.slice(0, 32000), truncated: text.length > 32000,
       self: own(native, "self") === true, dot: sender === dotID,
       confirmed: delivery === "" && own(native, "storageConfirmed") !== false,
       requestID: str(own(native, "requestId")), replyTo: str(own(own(native, "replyTo"), "messageId")),

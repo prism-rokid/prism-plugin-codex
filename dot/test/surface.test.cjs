@@ -95,7 +95,7 @@ function fixture({
       return true;
     },
   };
-  const context = vm.createContext({ document });
+  const context = vm.createContext({ document, setTimeout, clearTimeout });
   return { call: (command, expected, input) => vm.runInContext(expression(command, expected, input), context),
     clicked: () => clicked, editor, owner, button, insertions };
 }
@@ -252,4 +252,58 @@ test("bind rejects conflicting or ambiguous Dot ownership and markers", () => {
   Object.assign(staleMarker.owner.memoizedProps, props, { isOrbit: true });
   assert.ok(staleMarker.call("bind_status").stage);
   assert.ok(fixture({ portraitID: "dot-2" }).call("bind_status").stage);
+});
+
+function markdownEditor() {
+  const f = fixture({ useNativeComposer: true, siblingComposer: true });
+  const { editor } = f;
+  const controller = {
+    view: { dom: editor, state: { doc: { text: "" } } },
+    plainTextMode: false,
+    get persistedTextFormat() { return this.plainTextMode ? "plain" : "markdown"; },
+    getPersistedText(doc) { return this.plainTextMode ? doc.text : doc.text.replace(/[.~]/g, "\\$&"); },
+    getPlainText() { return this.view.state.doc.text; },
+    setPlainTextMode(value) { this.plainTextMode = value; },
+    setText(text) { this.view.state.doc = { text }; editor.innerText = text; },
+  };
+  editor.parentElement = { __reactFiber$editor: { memoizedProps: { composerController: controller } } };
+  return { ...f, controller };
+}
+
+const room = { dotID: "dot-1", roomID: "room-1" };
+const sample = { plainKey: "prism-dot-test", text: "hw.model ~/.codex\nC:\\temp\\a.txt \\~ https://example.com" };
+
+test("Dot submits literal text through the bound ProseMirror controller and restores rich editing", () => {
+  const f = markdownEditor();
+  const draft = f.call("fill", room, sample);
+  assert.equal(draft.plainKey, sample.plainKey);
+  assert.equal(f.controller.plainTextMode, true);
+  assert.equal(f.controller.getPersistedText(f.controller.view.state.doc), sample.text);
+  assert.equal(f.call("preflight", room, sample), true);
+  assert.equal(f.call("send", room, sample), true);
+  assert.equal(f.clicked(), 1);
+  assert.equal(f.call("restore_draft", room, { ...draft, submitted: true }), "pending");
+  f.controller.setText("");
+  assert.equal(f.call("restore_draft", room, { ...draft, submitted: true }), "restored");
+  assert.equal(f.controller.plainTextMode, false);
+  assert.equal(f.editor[sample.plainKey], undefined);
+});
+
+test("Dot aborts changed, expired or re-serialized documents without clicking or clearing newer edits", () => {
+  for (const change of [
+    f => f.controller.setText("user just typed"),
+    f => f.editor[sample.plainKey].restore(),
+    f => { f.controller.getPersistedText = () => "unexpected"; },
+  ]) {
+    const f = markdownEditor();
+    const draft = f.call("fill", room, sample);
+    assert.equal(f.call("preflight", room, sample), true);
+    change(f);
+    assert.equal(f.call("send", room, sample).stage, "draft_mismatch");
+    assert.equal(f.clicked(), 0);
+    const edited = f.editor.innerText === "user just typed";
+    f.call("restore_draft", room, { ...draft, submitted: false });
+    if (edited) assert.equal(f.editor.innerText, "user just typed");
+    assert.equal(f.controller.plainTextMode, false);
+  }
 });

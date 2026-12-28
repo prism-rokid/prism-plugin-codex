@@ -100,7 +100,14 @@ function reverseSyncRows(state) {
   return state.messages.filter((row) => row.confirmed && !row.external && !row.taskUpdate && !row.replyRoot && (row.dot || row.self));
 }
 
+// Only the native side may have acquired one layer of Markdown escaping.
+// Never normalize both sides: a literal backslash in a command is user data.
+function unescapeNativeText(text) {
+  return normalize(text).replace(/\\([\\.*_~\x60\[\]{}()#+!<>|:=-])/gu, "$1");
+}
+
 function acceptedRow(state, initial, text, submittedAt) {
+  if (state.targetID !== initial.targetID || scopeKey(state) !== scopeKey(initial)) return null;
   const previousIDs = new Set(initial.messages.map((row) => row.id));
   const anchorID = initial.messages.at(-1)?.id;
   // Virtualized history can replace the old tail after sending. In that case
@@ -109,7 +116,10 @@ function acceptedRow(state, initial, text, submittedAt) {
     state.messages.filter((row) => !previousIDs.has(row.id) && millis(row.createdAt) >= submittedAt - 1000) :
     newRows(state, previousIDs, anchorID);
   const newSelf = rows.filter((row) => row.self && row.confirmed && !row.external && !row.taskUpdate && !row.replyRoot);
-  return newSelf.length === 1 && normalize(newSelf[0].text) === normalize(text) ? newSelf[0] : null;
+  if (newSelf.length !== 1) return null;
+  const [row] = newSelf;
+  if (!row.id || row.dot || row.role !== "user" || row.truncated) return null;
+  return normalize(row.text) === text || unescapeNativeText(row.text) === text ? row : null;
 }
 
 function matchesHandoff(run, handoff) {
@@ -159,6 +169,18 @@ function createDotAdapter({ backend, PluginAdapterError, ledger, settings = {} }
     table.delete(key);
     table.set(key, value);
     while (table.size > 160) table.delete(table.keys().next().value);
+  }
+
+  // Only project the submitted spelling while both the bound native row
+  // and its original contents still match. Never rewrite edits or Dot replies.
+  function receiptRows(state) {
+    const key = scopeKey(state);
+    return state.messages.map((row) => {
+      if (!row.self || row.dot || row.role !== "user" || !row.confirmed) return row;
+      const run = runs.get(`${key}:${row.id}`);
+      if (!run?.escapedDigest || run.targetID !== state.targetID || run.escapedDigest !== digest(row.text)) return row;
+      return { ...row, text: unescapeNativeText(row.text) };
+    });
   }
 
   function observe(state) {
@@ -449,6 +471,7 @@ function createDotAdapter({ backend, PluginAdapterError, ledger, settings = {} }
             const receipt = { NativeMessageID: row.id, Accepted: true, Visible: true, Detail: "Confirmed the native Dot message." };
             const run = { runID: row.id, requestID: row.requestID, scopeKey: key, targetID: state.targetID, startedAt: wireDate(row.createdAt) || new Date().toISOString(),
               previousIDs: new Set(initial.messages.map((item) => item.id)), replyStartDeadline: submittedAt + REPLY_START_GRACE_MS, observedProgress: false };
+            if (normalize(row.text) !== text) run.escapedDigest = digest(row.text);
             remember(runs, `${key}:${run.runID}`, run);
             observe(state);
             remember(requests, requestKey, { receipt });
@@ -539,7 +562,7 @@ function createDotAdapter({ backend, PluginAdapterError, ledger, settings = {} }
       if (!fromCache) lastHistory = state;
       const revisions = new Map();
       function changes(current, source) {
-        const visible = historyTurns(current.messages, lastRun(current), current.typing).slice(-limit);
+        const visible = historyTurns(receiptRows(current), lastRun(current), current.typing).slice(-limit);
         if (source === "initial") visible.reverse();
         return visible.flatMap((turn) => {
           const previous = revisions.get(turn.turn_id);
@@ -581,7 +604,9 @@ function createDotAdapter({ backend, PluginAdapterError, ledger, settings = {} }
       const scope = scopeFor(session, failure);
       const state = await snapshot(scope).catch(() => null);
       const token = toText(marker);
-      const visible = Boolean(token && state?.messages.some((row) => row.confirmed && (row.id === token || row.text.includes(token))));
+      const visible = Boolean(token && state && receiptRows(state).some((row) =>
+        row.confirmed && (row.id === token || row.self && !row.dot && row.role === "user" &&
+          !row.external && !row.taskUpdate && !row.replyRoot && !row.truncated && row.text.includes(token))));
       return { Visible: visible, Marker: token, Evidence: visible ? "native-dot-conversation" : "", CheckedAt: new Date().toISOString(),
         FailureReason: visible ? "" : "The message could not be confirmed in the native Dot conversation." };
     },
