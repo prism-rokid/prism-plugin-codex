@@ -6,6 +6,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { createDotAdapter } = require("./adapter.cjs");
 const { createDesktopBackend } = require("./desktop.cjs");
+const { prepareDisplayForSend } = require("./display.cjs");
 const { PluginAdapterError, compatibleOutput } = require("./stdio.cjs");
 const { createDeliveryLedger } = require("./delivery-ledger.cjs");
 
@@ -16,7 +17,8 @@ const { dotNavigation } = require("./navigation.cjs");
 const leasePath = windowLeasePath("dot");
 const readDotWindowLease = (options) => readWindowLease(leasePath, options);
 const navigateToDot = (id) => dotNavigation(id, navigationExpression);
-const backend = createDesktopBackend({ readDotWindowLease, navigateToDot, withDesktopHostLock, CdpPageClient, PluginAdapterError });
+const backend = createDesktopBackend({ readDotWindowLease, navigateToDot, withDesktopHostLock,
+  CdpPageClient, PluginAdapterError, prepareDisplayForSend });
 const ledger = createDeliveryLedger(path.join(path.dirname(leasePath), "dot-delivery.sqlite"));
 
 const output = compatibleOutput(process.stdout);

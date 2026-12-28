@@ -319,3 +319,38 @@ test("a local thread change during capture discards the old approval before publ
   assert.equal((await s.adapter.readStatus(session)).status, "running");
   assert.equal(s.locked, false);
 });
+
+test("opening a Panel draft reuses the locked controller, submission still rechecks the exact draft", async t => {
+  const s = fixture(t);
+  const draft = { current_thread_id: "", client_thread_id: "first-draft", composer_available: true,
+    composer_text: "", composer_has_attachments: false };
+  let opened = false, controls = 0, submits = 0;
+  s.currentThreadRuntimeState = async ({ alreadyAttached } = {}) => {
+    if (!alreadyAttached) await s.ensureReady();
+    return opened ? { ...draft } : { current_thread_id: session.NativeThreadID };
+  };
+  s.startNewProjectlessThread = async () => { opened = true; };
+  s.waitForFreshDraft = async id => assert.equal(id, session.NativeThreadID);
+  s.composerControlState = async () => ({});
+  s.closedComposerControls = async () => { controls++; return {}; };
+  s.sendMessage = async payload => {
+    assert.equal(payload.draftFingerprint, "first-draft");
+    submits++;
+    throw new Error("end before native submission");
+  };
+  const request = { DraftID: "panel-draft", Message: { PrismMessageID: "p1", Text: "sample" } };
+  const result = await s.adapter.openDraft({ DraftID: request.DraftID });
+  assert.equal(result.draft_fingerprint, draft.client_thread_id);
+  assert.equal(s.ready.length, 2);
+  assert.equal(controls, 1);
+  draft.client_thread_id = "different";
+  await assert.rejects(s.adapter.startDraftWithMessage(request), /draft_stale/);
+  draft.client_thread_id = "first-draft";
+  draft.composer_text = "local typing";
+  await assert.rejects(s.adapter.startDraftWithMessage(request), /draft_stale/);
+  assert.equal(submits, 0);
+  draft.composer_text = "";
+  await assert.rejects(s.adapter.startDraftWithMessage(request), /end before native submission/);
+  assert.equal(submits, 1);
+  assert.equal(controls, 1);
+});

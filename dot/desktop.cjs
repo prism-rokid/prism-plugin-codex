@@ -21,7 +21,8 @@ function targetSocket(lease, targets) {
   return socket.href;
 }
 
-function createDesktopBackend({ CdpPageClient, PluginAdapterError, readDotWindowLease, navigateToDot, withDesktopHostLock }) {
+function createDesktopBackend({ CdpPageClient, PluginAdapterError, readDotWindowLease, navigateToDot,
+  withDesktopHostLock, prepareDisplayForSend }) {
   const fail = (code, message) => new PluginAdapterError(code, message);
 
   function boundIdentity(binding) {
@@ -147,7 +148,7 @@ function createDesktopBackend({ CdpPageClient, PluginAdapterError, readDotWindow
         if (command === "inspect") result.targetID = lease.target_id;
         return result;
       };
-      return await operation({ state, call });
+      return await operation({ state, call, assertCurrentLease });
     } finally {
       await page.close();
     }
@@ -208,10 +209,25 @@ function createDesktopBackend({ CdpPageClient, PluginAdapterError, readDotWindow
     },
 
     send(expected, text, markSubmitted, assertReady) {
-      return withDesktopHostLock(() => withPage(async ({ state, call }) => {
-        assertReady(state);
-        if (state.typing) throw fail("dot_send_unavailable", "Dot is still replying.");
-        if (!state.canSend) throw fail("dot_send_unavailable", "The Dot editor could not be identified.");
+      return withDesktopHostLock(() => withPage(async ({ state, call, assertCurrentLease }) => {
+        const check = () => {
+          assertReady(state);
+          if (state.typing) throw fail("dot_send_unavailable", "Dot is still replying.");
+          if (!state.canSend) throw fail("dot_send_unavailable", "The Dot editor could not be identified.");
+        };
+        check();
+        // Wake only for an eligible send. Recheck the same lease and capture a
+        // fresh receipt baseline before changing the composer after a wake.
+        await assertCurrentLease();
+        const display = await prepareDisplayForSend?.();
+        if (display === "failed") {
+          throw fail("dot_display_asleep", "Could not verify that the Mac display woke. Nothing was submitted.");
+        }
+        if (display === "woke") {
+          await assertCurrentLease();
+          state = await call("inspect");
+          check();
+        }
         const draft = await call("fill", { text, plainKey: "prism-dot-" + randomUUID() });
         const input = { text, plainKey: draft.plainKey };
         let submitted = false;

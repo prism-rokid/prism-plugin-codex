@@ -77,12 +77,17 @@ function fixture(options = {}) {
           return [{ ...element({ "data-above-composer-conversation-id": foreground }), parentElement: element({}) }];
         }
         if (s === '[data-app-action-sidebar-thread-row]') return rows;
+        if (options.fileDraft && s === '.messaging-root [data-role="composer"]') return [Object.assign(element({}), {
+          getClientRects: () => options.fileDraft.hiddenComposer ? [] : [1],
+          querySelectorAll: selector => selector === 'input[type="file"]' ? [{ files: options.fileDraft.empty ? [] : [{ name: 'pending.txt' }], getClientRects: () => [] }] : [],
+        })];
+        if (s === '[data-sidebar-destination][aria-current="page"]' && !draftOptions && !foreground && !options.noDestination) return [element({})];
         if (draftOptions && (s === '[data-codex-composer="true"]' || s === '[data-codex-composer]'
           || s === '[data-codex-composer-root]')) return [composer];
         if (draftOptions && (s === 'textarea' || s === '[contenteditable="true"]'
           || s === '[contenteditable="plaintext-only"]')) return s === 'textarea' ? [editor] : [];
         if (s === blocker) return [Object.assign(element({}), { value: "unsent" })];
-        if (s.endsWith("button")) return !draftOptions || draftOptions.localizedStop ? [element({ "aria-label": "停止生成" })] : [];
+        if (s.endsWith("button")) return options.localizedStop !== false && (!draftOptions || draftOptions.localizedStop) ? [element({ "aria-label": "停止生成" })] : [];
         return [];
       });
     },
@@ -224,3 +229,105 @@ for (const [name, options, selection = {}] of [
 ]) {
   test(`显式空草稿选择仍拒绝${name}`, () => draftSelectionRefused(options, selection));
 }
+
+// Dot 前台没有 Codex conversation marker，目标项目会话仍保留 client alias。
+test("macOS 共享恢复按目标真实 UUID 返回 Dot 后的既有项目会话", async () => {
+  const { controller, clicks } = fixture({ foreground: "", localizedStop: false });
+  controller.options.sharedWindowThreadID = () => TARGET;
+  assert.equal(await controller.restoreSharedWindowCodexThread(), TARGET);
+  assert.deepEqual(clicks, [TARGET]);
+});
+
+for (const [name, mutate, code = "codex_thread_ambiguous"] of [
+  ["非本地目标", rows => rows[1].setAttribute("data-app-action-sidebar-thread-host-id", "remote")],
+  ["冲突目标别名", (rows, row) => rows.push(row(TARGET, TARGET))],
+  ["别名重用", (rows, row) => rows.push(row(OTHER, OTHER))],
+  ["禁用目标", rows => { rows[1].disabled = true; }, "codex_thread_disabled"],
+]) test(`macOS Dot 回切拒绝${name}`, async () => {
+  const { controller, clicks } = fixture({ foreground: "", localizedStop: false, rows: mutate });
+  controller.options.sharedWindowThreadID = () => TARGET;
+  assert.equal(await controller.restoreSharedWindowCodexThread(), code);
+  assert.deepEqual(clicks, []);
+});
+
+for (const [name, blocker, code] of [
+  ["草稿", "textarea", "desktop_draft"],
+  ["附件", ".composer-attachment-surface", "desktop_attachments"],
+  ["审批", '[data-codex-approval-surface="true"]', "desktop_busy"],
+  ["对话框", '[role="dialog"]', "desktop_busy"],
+  ["菜单", '[role="menu"]', "desktop_busy"],
+]) test(`macOS Dot 回切保留${name}保护`, async () => {
+  const { controller, clicks } = fixture({ foreground: "", localizedStop: false, blocker });
+  controller.options.sharedWindowThreadID = () => TARGET;
+  assert.equal(await controller.restoreSharedWindowCodexThread(), code);
+  assert.deepEqual(clicks, []);
+});
+
+for (const alias of [TARGET, 'local:' + TARGET]) test(`Dot 回切兼容普通原生行 ${alias}`, async () => {
+  const { controller, clicks } = fixture({ foreground: "", localizedStop: false, rows: rows => {
+    rows[1].setAttribute('data-app-action-sidebar-thread-id', alias);
+  } });
+  controller.options.sharedWindowThreadID = () => TARGET;
+  assert.equal(await controller.restoreSharedWindowCodexThread(), alias);
+  assert.deepEqual(clicks, [TARGET]);
+});
+
+test("Dot 回切不会绕过正在输入和停止生成保护", async () => {
+  for (const options of [{ localizedStop: true }, { localizedStop: false, blocker: '.typing-indicator[data-visible="true"]' }]) {
+    const { controller, clicks } = fixture({ foreground: "", ...options });
+    controller.options.sharedWindowThreadID = () => TARGET;
+    assert.equal(await controller.restoreSharedWindowCodexThread(), "desktop_busy");
+    assert.deepEqual(clicks, []);
+  }
+});
+
+test("没有激活的 Agent 标记时不以空前台 ID 猜测可回切的会话", async () => {
+  const { controller, clicks } = fixture({ foreground: "", localizedStop: false, noDestination: true });
+  controller.options.sharedWindowThreadID = () => TARGET;
+  assert.equal(await controller.restoreSharedWindowCodexThread(), "codex_thread_not_visible");
+  assert.deepEqual(clicks, []);
+});
+
+for (const alias of [TARGET, 'local:' + TARGET]) test(`Dot 回切在普通行原生身份冲突时拒绝 ${alias}`, async () => {
+  const { controller, clicks } = fixture({ foreground: "", localizedStop: false, rows: rows => {
+    rows[1].setAttribute('data-app-action-sidebar-thread-id', alias);
+    rows[1].setAttribute('data-sidebar-archive-thread-id', OTHER);
+  } });
+  controller.options.sharedWindowThreadID = () => TARGET;
+  assert.equal(await controller.restoreSharedWindowCodexThread(), 'codex_thread_ambiguous');
+  assert.deepEqual(clicks, []);
+});
+
+for (const native of [null, '', TARGET]) test(`Dot 回切兼容未暴露冲突证据的普通行 ${native}`, async () => {
+  const { controller, clicks } = fixture({ foreground: "", localizedStop: false, rows: rows => {
+    rows[1].setAttribute('data-app-action-sidebar-thread-id', TARGET);
+    rows[1].setAttribute('data-sidebar-archive-thread-id', native);
+  } });
+  controller.options.sharedWindowThreadID = () => TARGET;
+  assert.equal(await controller.restoreSharedWindowCodexThread(), TARGET);
+  assert.equal(clicks.length, 1);
+});
+
+test('Dot 回切拒绝附件 surface 尚未挂载但隐藏 file input 已有文件的当前 composer', async () => {
+  const { controller, clicks } = fixture({ foreground: "", localizedStop: false, fileDraft: {} });
+  controller.options.sharedWindowThreadID = () => TARGET;
+  assert.equal(await controller.restoreSharedWindowCodexThread(), 'desktop_attachments');
+  assert.deepEqual(clicks, []);
+});
+
+for (const fileDraft of [{ empty: true }, { hiddenComposer: true }]) test(`Dot 回切忽略无文件或非当前 composer ${JSON.stringify(fileDraft)}`, async () => {
+  const { controller, clicks } = fixture({ foreground: "", localizedStop: false, fileDraft });
+  controller.options.sharedWindowThreadID = () => TARGET;
+  assert.equal(await controller.restoreSharedWindowCodexThread(), TARGET);
+  assert.deepEqual(clicks, [TARGET]);
+});
+
+for (const platform of ['linux', 'win32']) test(`${platform} 普通行选择不受 macOS 新保护影响`, async () => {
+  const { controller, clicks } = fixture({ platform, foreground: "", localizedStop: false, fileDraft: {}, rows: rows => {
+    rows[1].setAttribute('data-app-action-sidebar-thread-id', TARGET);
+    rows[1].setAttribute('data-sidebar-archive-thread-id', OTHER);
+  } });
+  controller.options.sharedWindowThreadID = () => TARGET;
+  assert.equal(await controller.restoreSharedWindowCodexThread(), TARGET);
+  assert.equal(clicks.length, 1);
+});

@@ -102,27 +102,35 @@ function verifyProjectDraftSource(fingerprint) {
 function localCodexSelection(threadID, from) {
   const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
   const draft = from?.draftFingerprint;
+  const returning = from === "";
   if (process.platform !== "darwin" || !uuid.test(threadID) || from === threadID) return "null";
-  if (draft ? !/^client-new-thread:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(draft) : !uuid.test(from)) return "null";
+  if (draft ? !/^client-new-thread:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(draft) : !returning && !uuid.test(from)) return "null";
+  // An empty foreground ID alone can also mean an unbound draft. Require
+  // another active sidebar destination before returning from a shared agent.
+  const verifySource = returning
+    ? `if (currentThreadId || !nodes('[data-sidebar-destination][aria-current="page"]').length) return null;`
+    : `if (currentThreadId !== ${JSON.stringify(draft ? "" : from)}) return 'desktop_busy';`;
   return navigationExpression(threadID, `
-    const source = ${JSON.stringify(draft ? "" : from)};
     const currentThreadId = ${foregroundThreadIdExpression()};
-    if (currentThreadId !== source) return 'desktop_busy';
+    ${verifySource}
     if (nodes('[role="dialog"], [role="menu"], [aria-modal="true"]').length) return 'desktop_busy';
-    const rows = nodes('[data-app-action-sidebar-thread-row]');
+    const rows = [...document.querySelectorAll('[data-app-action-sidebar-thread-row]')];
     const alias = el => el.getAttribute('data-app-action-sidebar-thread-id') || '';
     const native = el => el.getAttribute('data-sidebar-archive-thread-id');
     const local = el => el.getAttribute('data-app-action-sidebar-thread-host-id') === 'local'
       && el.getAttribute('data-app-action-sidebar-thread-kind') === 'local'
       && /^local:client-new-thread:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(alias(el));
-    const selected = rows.filter(el => el.getAttribute('data-app-action-sidebar-thread-selected') === 'true');
-    ${draft ? verifyProjectDraftSource(draft)
-      : "if (!selected.length || !selected.every(el => local(el) && native(el) === source)) return null;"}
+    const selected = rows.filter(el => visible(el) && el.getAttribute('data-app-action-sidebar-thread-selected') === 'true');
+    ${draft ? verifyProjectDraftSource(draft) : returning ? "" :
+      `if (!selected.length || !selected.every(el => local(el) && native(el) === ${JSON.stringify(from)})) return null;`}
     const matches = rows.filter(el => native(el) === identity);
     if (!matches.length) return null;
+    ${returning ? "if (matches.every(el => alias(el) === identity || alias(el) === 'local:' + identity)) return null;" : ""}
     if (!matches.every(local) || new Set(matches.map(alias)).size !== 1
       || rows.some(el => alias(el) === alias(matches[0]) && native(el) !== identity)) return 'codex_thread_ambiguous';
-    const target = matches.find(el => !el.disabled && el.getAttribute('aria-disabled') !== 'true');
+    const visibleMatches = matches.filter(visible);
+    if (!visibleMatches.length) return null;
+    const target = visibleMatches.find(el => !el.disabled && el.getAttribute('aria-disabled') !== 'true');
     if (!target) return 'codex_thread_disabled';
     target.click();
     return identity;
@@ -132,17 +140,39 @@ function localCodexSelection(threadID, from) {
 // Run the draft check and the sidebar navigation in the same renderer turn.
 function managedNavigation(threadID, from = "") {
   const select = `const selection = ${localCodexSelection(threadID, from)}; if (selection) return selection;`;
+  const checkStopFirst = !from || Boolean(from.draftFingerprint);
+  const macSafety = process.platform !== "darwin" ? "" : `
+    // File inputs are intentionally hidden even in the current composer. The
+    // native attachment preview can mount after files have already been picked.
+    const composers = [...document.querySelectorAll('[data-codex-composer-root], [data-thread-scroll-footer], .messaging-root [data-role="composer"]')].filter(visible);
+    if (composers.some(composer => [...composer.querySelectorAll('input[type="file"]')].some(input => input.files?.length))) return 'desktop_attachments';
+    // Keep old rows without a native identity compatible. A conflicting real
+    // UUID on a fallback candidate, however, is evidence that it is not ours.
+    const requested = ${JSON.stringify(threadID)};
+    const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+    if (uuid.test(requested)) {
+      const rows = [...document.querySelectorAll('[data-app-action-sidebar-thread-row]')].filter(visible);
+      const alias = row => row.getAttribute('data-app-action-sidebar-thread-id') || '';
+      const exact = rows.filter(row => alias(row) === requested);
+      const candidates = exact.length ? exact : rows.filter(row => alias(row).endsWith(':' + requested));
+      if (candidates.some(row => {
+        const native = row.getAttribute('data-sidebar-archive-thread-id') || '';
+        return uuid.test(native) && native.toLowerCase() !== requested.toLowerCase();
+      })) return 'codex_thread_ambiguous';
+    }
+  `;
   return `(() => {
     const visible = el => el.getClientRects().length && !el.closest('[inert],[hidden],[aria-hidden="true"]');
     const editors = document.querySelectorAll('[contenteditable="true"], [contenteditable="plaintext-only"], textarea');
     if ([...editors].some(el => visible(el) && (el.value ?? el.innerText ?? el.textContent ?? '').trim()
       && !${emptySuggestionExpression("el")})) return 'desktop_draft';
-    ${from?.draftFingerprint ? "" : select}
+    ${macSafety}
+    ${checkStopFirst ? "" : select}
     // Some desktop versions expose only a localized Stop button.
     const buttons = document.querySelectorAll('[data-codex-composer-root] button, [data-thread-scroll-footer] button');
     if ([...buttons].some(el => visible(el) && /^(stop( generating| response| streaming| running| codex)?|停止(生成|运行|响应|回复)?|中断)($|\\s|[（(])/i
         .test((el.getAttribute('aria-label') || el.getAttribute('title') || '').trim()))) return 'desktop_busy';
-    ${from?.draftFingerprint ? select : ""}
+    ${checkStopFirst ? select : ""}
     return ${codexNavigation(threadID)};
   })()`;
 }
@@ -178,6 +208,15 @@ function toggleProjectSection(projectId, restoreHeading) {
   if (!rect.width || !rect.height) return "";
   toggle.click();
   return heading;
+}
+
+// Project action menus also expose aria-expanded. Only the unique disclosure
+// button in the expected state may be used for a temporary selection.
+function projectSelectionToggle(projectId, expand) {
+  const rows = document.querySelectorAll('[data-app-action-sidebar-project-id=' + JSON.stringify(projectId) + ']');
+  if (rows.length !== 1 || rows[0].getAttribute('data-app-action-sidebar-project-collapsed') !== String(expand)) return null;
+  const buttons = rows[0].querySelectorAll('button[aria-expanded="' + String(!expand) + '"]:not([aria-haspopup])');
+  return buttons.length === 1 ? buttons[0] : null;
 }
 
 // React props can retain DOM nodes, Window proxies and cyclic Fiber owners.
@@ -2897,10 +2936,8 @@ class CodexDesktopController extends CdpPageClient {
     const cwd = this.options.sharedWindowThreadCwd?.() || "";
     let result = await this.navigateSharedThread(requested);
     if (result === "codex_thread_not_visible" && requested && cwd) {
-      const projectID = await this.projectIdForCwd(normalizeCwdForMatch(cwd)).catch(() => "");
-      if (projectID && (await this.ensureProjectExpanded(projectID).catch(() => null))?.expanded === true) {
-        result = await this.navigateSharedThread(requested);
-      }
+      const expandedResult = await this.withExpandedThreadProject(cwd, () => this.navigateSharedThread(requested));
+      if (expandedResult) result = expandedResult;
     }
     if (result !== "codex_thread_not_visible" || !requested || this.hostConnection) return result;
     // Older rows sometimes only mount after returning to the Codex surface.
@@ -2908,6 +2945,31 @@ class CodexDesktopController extends CdpPageClient {
     const previous = await this.navigateSharedThread("");
     if (previous === "desktop_busy" || previous === "desktop_attachments" || previous === "desktop_draft") return previous;
     return previous && !SHARED_SWITCH_FAILURES.has(previous) ? previous : result;
+  }
+
+  async withExpandedThreadProject(cwd, select) {
+    const projectID = await this.projectIdForCwd(normalizeCwdForMatch(cwd)).catch(() => "");
+    if (!projectID) return null;
+    const host = this.hostConnection, socket = this.ws, page = this.pageTarget;
+    const toggleSection = (heading = "") => this.evaluate(
+      `(${toggleProjectSection.toString()})(${JSON.stringify(projectID)}, ${JSON.stringify(heading)})`,
+    );
+    const scoped = process.platform === "darwin" && Boolean(host);
+    const opened = scoped && await toggleSection().catch(() => "");
+    let expansion;
+    try {
+      if (opened) await sleep(120);
+      expansion = await this.ensureProjectExpanded(projectID, scoped ? { forSelection: true } : {}).catch(() => null);
+      return expansion?.expanded === true ? await select() : null;
+    } finally {
+      if (scoped && host === this.hostConnection && socket === this.ws && page === this.pageTarget) {
+        // Restore only controls whose exact state still matches our own change.
+        if (expansion?.expanded === true && expansion.alreadyExpanded === false) {
+          await this.clickDomElement(`(${projectSelectionToggle.toString()})(${JSON.stringify(projectID)}, false)`).catch(() => {});
+        }
+        if (opened) await toggleSection(opened).catch(() => {});
+      }
+    }
   }
 
   // Track the DOM relationship between the permission control and its menu.
@@ -3959,7 +4021,7 @@ class CodexDesktopController extends CdpPageClient {
     return normalizedProjectId;
   }
 
-  async ensureProjectExpanded(projectId, { forCreation = false } = {}) {
+  async ensureProjectExpanded(projectId, { forCreation = false, forSelection = false } = {}) {
     const normalized = String(projectId || "").trim();
     if (!normalized) {
       return { expanded: false, reason: "project_id_missing" };
@@ -3985,17 +4047,22 @@ class CodexDesktopController extends CdpPageClient {
       await sleep(120);
       projectVisible = true;
     }
-    const expandScript = `(() => {
-      const row = document.querySelector('[data-app-action-sidebar-project-id=${JSON.stringify(normalized)}]');
-      if (!row) return null;
-      if (row.getAttribute('data-app-action-sidebar-project-collapsed') !== 'true') return null;
-      // Recent macOS project rows expose aria-expanded on the actions
-      // popup. Opening that popup would cover the new-chat button.
-      return row.querySelector('button[aria-expanded]${forCreation && process.platform === "darwin" ? ":not([aria-haspopup])" : ""}');
-    })()`;
+    const expandScript = forSelection
+      ? `(${projectSelectionToggle.toString()})(${JSON.stringify(normalized)}, true)`
+      : `(() => {
+        const row = ${rowScript};
+        if (!row || row.getAttribute('data-app-action-sidebar-project-collapsed') !== 'true') return null;
+        // Recent macOS project rows also expose aria-expanded on the actions popup.
+        return row.querySelector('button[aria-expanded]${forCreation && process.platform === "darwin" ? ":not([aria-haspopup])" : ""}');
+      })()`;
     const needsExpand = await this.evaluate(visibleElementScript(expandScript)).catch(() => false);
+    if (forSelection && !needsExpand && await this.evaluate(`(() => {
+      const row = ${rowScript};
+      return !row || row.getAttribute('data-app-action-sidebar-project-collapsed') === 'true';
+    })()`)) return { expanded: false, reason: "project_toggle_unavailable" };
     if (needsExpand) {
-      await this.clickElement(expandScript);
+      if (forSelection) await this.clickDomElement(expandScript);
+      else await this.clickElement(expandScript);
       await sleep(180);
     }
     return { expanded: true, alreadyExpanded: !needsExpand };
@@ -4065,13 +4132,7 @@ class CodexDesktopController extends CdpPageClient {
     if (!clicked && requireWindowScopedSelect && cwd) {
       // Collapsed projects do not render their thread rows; expand the owning
       // project before giving up on the in-page switch.
-      const projectId = await this.projectIdForCwd(normalizeCwdForMatch(cwd)).catch(() => "");
-      if (projectId) {
-        const expansion = await this.ensureProjectExpanded(projectId).catch(() => null);
-        if (expansion && expansion.expanded === true) {
-          clicked = await clickRow();
-        }
-      }
+      clicked = Boolean(await this.withExpandedThreadProject(cwd, clickRow));
     }
     if (clicked) {
       const clickedDeadline = Date.now() + THREAD_SELECTION_TIMEOUT_MS;

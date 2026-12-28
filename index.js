@@ -4135,8 +4135,7 @@ async function activateThread(threadID) {
   await focusTarget(threadID);
 }
 
-async function activateNewThread(cwd = "") {
-  const controller = await codexDesktopController();
+async function activateNewThread(controller, cwd = "") {
   if (cwd) {
     await controller.startNewThreadInProject(cwd);
     return;
@@ -4248,7 +4247,7 @@ async function startSessionWithMessage(req) {
     throw new Error("codex desktop draft is already open; first message was not sent");
   }
   const controller = await codexDesktopController();
-  await activateNewThread(cwd);
+  await activateNewThread(controller, cwd);
   try {
     await controller.waitForFreshDraft(previousThreadID, 2200);
   } catch {
@@ -4393,8 +4392,8 @@ function publicDraftControlOptions(options = []) {
   return publicControlOptions(options);
 }
 
-async function describeCodexDraftControls(controller, expectedFingerprint = "") {
-  const runtime = await controller.currentThreadRuntimeState().catch(() => null);
+async function assertCodexDraftComposer(controller, expectedFingerprint, alreadyAttached = false) {
+  const runtime = await controller.currentThreadRuntimeState({ alreadyAttached }).catch(() => null);
   const activeThreadID = firstNonEmpty(runtime && runtime.current_thread_id);
   if (isThreadID(activeThreadID)) {
     throw draftStale("desktop foreground changed to a conversation");
@@ -4413,6 +4412,10 @@ async function describeCodexDraftControls(controller, expectedFingerprint = "") 
   if (!current || typeof current !== "object") {
     throw draftStale("desktop draft composer is not readable");
   }
+}
+
+async function describeCodexDraftControls(controller, expectedFingerprint = "") {
+  await assertCodexDraftComposer(controller, expectedFingerprint);
   const interactiveControls = await readCodexInteractiveControls(controller);
   return {
     interactive_controls: interactiveControls,
@@ -4420,38 +4423,48 @@ async function describeCodexDraftControls(controller, expectedFingerprint = "") 
   };
 }
 
-async function assertActiveMobileDraft(draftID) {
+async function assertActiveMobileDraft(draftID, { forSubmission = false } = {}) {
   purgeExpiredMobileDrafts();
   const draft = mobileDrafts.get(String(draftID || "").trim());
   if (!draft) throw draftStale("draft is unknown to this plugin process");
   const controller = await codexDesktopController();
+  if (forSubmission) {
+    // No menu is returned on submit. Still check the live fingerprint, draft
+    // contents, approvals and composer in the same exclusive operation.
+    await assertCodexDraftComposer(controller, draft.client_thread_id, true);
+    return { draft, controller };
+  }
   const controls = await describeCodexDraftControls(controller, draft.client_thread_id);
   return { draft, controller, controls };
 }
 
 async function openDraft(req) {
+  const startedAt = Date.now();
   purgeExpiredMobileDrafts();
   const draftID = firstNonEmpty(req && req.DraftID, req && req.draft_id);
   if (!draftID) throw new Error("codex openDraft requires draft_id");
   const cwd = projectCwdOrEmpty(req && (req.Cwd || req.cwd) ? (req.Cwd || req.cwd) : "");
   const controller = await codexDesktopController();
-  const previous = await currentDesktopRuntimeSnapshot().catch(() => null);
+  const previous = await controller.currentThreadRuntimeState({ alreadyAttached: true }).catch(() => null);
   const previousThreadID = firstNonEmpty(previous && previous.current_thread_id);
   if (!isThreadID(previousThreadID) && !isReplaceableAnonymousDraft(previous)) {
     throw new Error("native_draft_conflict: Codex Desktop has an unsent or unreadable draft. Existing text and attachments have been preserved; send or save the draft in Codex Desktop, open an empty draft, then retry.");
   }
-  await activateNewThread(cwd);
+  const activateAt = Date.now();
+  await activateNewThread(controller, cwd);
   try {
     await waitForFreshCodexDraft(controller, previous, 2200);
   } catch {
     throw new Error("codex could not open a fresh desktop draft");
   }
-  const runtime = await controller.currentThreadRuntimeState().catch(() => null);
+  const runtime = await controller.currentThreadRuntimeState({ alreadyAttached: true }).catch(() => null);
   const fingerprint = anonymousDraftFingerprint(runtime);
   if (!fingerprint) {
     throw draftStale("desktop draft fingerprint is not readable");
   }
+  const controlsAt = Date.now();
   const controls = await describeCodexDraftControls(controller, fingerprint);
+  logTiming("draft.open", startedAt, { activate_ms: controlsAt - activateAt, controls_ms: Date.now() - controlsAt });
   // Desktop has only one foreground anonymous draft. Any older remote draft
   // handle is stale now, including the idempotent same-fingerprint case.
   mobileDrafts.clear();
@@ -4532,7 +4545,8 @@ async function startDraftWithMessage(req) {
   if (!draftID || !messageID || !visibilityMarker) {
     throw new Error("codex startDraftWithMessage requires draft_id, PrismMessageID and text or attachments");
   }
-  const { draft, controller } = await assertActiveMobileDraft(draftID);
+  const validateAt = Date.now();
+  const { draft, controller } = await assertActiveMobileDraft(draftID, { forSubmission: true });
   const previous = startedSessionState(messageID);
   if (previous) {
     const threadID = await resolveStartedThreadIDAfterSend({
@@ -4575,6 +4589,7 @@ async function startDraftWithMessage(req) {
       mimeType: attachment.MIMEType,
     })),
   });
+  const resolveAt = Date.now();
   const threadID = await resolveStartedThreadIDAfterSend({ previousThreadID: draft.previous_thread_id, timeoutMs: THREAD_POST_SEND_RESOLVE_MS });
   if (!isThreadID(threadID)) throw new Error("codex could not obtain a native thread id after draft submission");
   rememberThreadAttachmentNames(threadID, messageID, text, attachments, startedAt);
@@ -4583,7 +4598,10 @@ async function startDraftWithMessage(req) {
   const nativeMessageID = encodeRunContext(runContext);
   updateStartedSessionState(messageID, { native_message_id: nativeMessageID, status: "submitted" });
   const session = toSession(threadID, draft.cwd);
+  const verifyAt = Date.now();
   const visibility = await verifyVisibility(session, visibilityMarker, { allowAttachmentMatch: attachments.length > 0, sinceMs: startedAt });
+  logTiming("draft.start", validateAt, { send_ms: resolveAt - startedAt, resolve_ms: verifyAt - resolveAt,
+    verify_ms: Date.now() - verifyAt, visible: visibility.Visible });
   if (!visibility.Visible) throw new Error(`codex could not verify the draft first message: ${firstNonEmpty(visibility.FailureReason)}`);
   updateStartedSessionState(messageID, { status: "visible" });
   mobileDrafts.delete(draftID);
