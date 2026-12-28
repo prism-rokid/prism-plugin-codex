@@ -2514,22 +2514,34 @@ async function markerVisible(threadID, marker, options = {}) {
   }
 }
 
+// Desktop may serialize a plain text node as Markdown. Only undo one layer
+// of punctuation escapes in the native candidate, never in the requested
+// text. Do not normalize arbitrary user messages or collapse literal paths.
+function matchesSubmittedText(content, expected, fullMessage) {
+  const text = visibleUserHistoryText(content).replace(/\r\n/g, "\n");
+  const marker = expected.replace(/\r\n/g, "\n");
+  if (text === marker || (!fullMessage && text.includes(marker))) return true;
+  return text.includes("\\") &&
+    text.replace(/\\([\\.*_~\x60\[\]{}()#+!<>|:=-])/g, "$1") === marker;
+}
+
 function rolloutContainsVisibilityMarker(file, marker, options = {}) {
   const expected = String(marker || "").trim();
   if (!expected) return false;
+  const sinceMs = Number(options.sinceMs) || 0;
   for (const row of readRecentRolloutRows(file, 1)) {
     const payload = row && row.payload && typeof row.payload === "object" ? row.payload : null;
     if (!payload) continue;
-    if (payload.type === "user_message" && typeof payload.message === "string" && payload.message.includes(expected)) {
-      return true;
+    if (sinceMs > 0) {
+      const rowTime = Date.parse(asISOString(row.timestamp_ms ?? row.timestamp ?? payload.created_at));
+      if (!Number.isFinite(rowTime) || rowTime < sinceMs) continue;
     }
-    if (payload.type !== "message" || String(payload.role || "").toLowerCase() !== "user") continue;
-    const rowTime = Date.parse(firstNonEmpty(row.timestamp, row.timestamp_ms));
-    const sinceMs = Number(options.sinceMs) || 0;
-    if (sinceMs > 0 && Number.isFinite(rowTime) && rowTime < sinceMs) continue;
-    if (extractTextFromContent(payload.content, "user").includes(expected)) {
-      return true;
+    if (row.type === "event_msg" && payload.type === "user_message" && typeof payload.message === "string") {
+      if (matchesSubmittedText(payload.message, expected, sinceMs > 0)) return true;
+      continue;
     }
+    if (row.type !== "response_item" || payload.type !== "message" || String(payload.role || "").toLowerCase() !== "user") continue;
+    if (matchesSubmittedText(extractTextFromContent(payload.content, "user"), expected, sinceMs > 0)) return true;
     if (attachmentsFromContent(payload.content).some((attachment) => attachment.name === expected)) {
       return true;
     }

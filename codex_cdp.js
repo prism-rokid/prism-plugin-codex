@@ -484,6 +484,61 @@ function hiddenRootMenuClickExpression(kind, key, validate = false) {
   })()`;
 }
 
+// The rich editor can persist literal text as Markdown (hw.model -> hw\.model).
+// Use the native controller's plain format for just this empty composer. Keep the
+// restore handle in the renderer so a lost CDP connection cannot strand the mode.
+function beginPlainSubmission(editor, key) {
+  if (!editor) return false;
+  let controller;
+  for (let el = editor; el && !controller; el = el.parentElement) {
+    const fiber = Object.keys(el).find(name => name.startsWith("__reactFiber$"));
+    for (let node = el[fiber], depth = 0; node && depth < 24; node = node.return, depth++) {
+      const candidate = node.memoizedProps?.composerController;
+      if (candidate?.view?.dom === editor) {
+        controller = candidate;
+        break;
+      }
+    }
+  }
+  if (!controller || controller.plainTextMode !== false || controller.persistedTextFormat !== "markdown" ||
+      typeof controller.setPlainTextMode !== "function" || typeof controller.getPersistedText !== "function") return false;
+  const { view } = controller;
+  if (view.isDestroyed || controller.getPersistedText(view.state.doc) !== "") return "draft_stale";
+  const restore = () => {
+    clearTimeout(timer);
+    delete window[key];
+    if (!view.isDestroyed && controller.view === view && controller.plainTextMode) controller.setPlainTextMode(false);
+  };
+  let timer = setTimeout(restore, 15000);
+  let verifiedDoc;
+  const active = () => !view.isDestroyed && controller.view === view && controller.persistedTextFormat === "plain";
+  window[key] = {
+    restore,
+    matches(current, text) {
+      if (current !== editor || !active()) return false;
+      const doc = view.state.doc;
+      if (controller.getPersistedText(doc, { submitted: true }).replace(/\r\n/g, "\n").trim() !== text) return false;
+      verifiedDoc = doc;
+      return true;
+    },
+    ready() {
+      // ProseMirror documents are immutable. Check again when resolving the
+      // button and renew the disconnect timer for the mouse event sequence.
+      if (!active() || !verifiedDoc || verifiedDoc !== view.state.doc || !editor.isConnected) return false;
+      clearTimeout(timer);
+      timer = setTimeout(restore, 15000);
+      return true;
+    },
+  };
+  try {
+    controller.setPlainTextMode(true);
+    return true;
+  } catch (error) {
+    restore();
+    throw error;
+  }
+}
+
 function composerEditableElementExpression() {
   return `(() => {
     const visible = (element) => {
@@ -3163,7 +3218,7 @@ class CodexDesktopController extends CdpPageClient {
     throw new Error(`queue_unavailable: native composer did not become submit-ready: ${JSON.stringify(diagnostic)}`);
   }
 
-  async clickComposerPrimaryButton(expectedSubmissionKind = "", threadID = "") {
+  async clickComposerPrimaryButton(expectedSubmissionKind = "", threadID = "", plainKey = "") {
     const facts = await this.evaluate(composerPrimaryActionRuntimeExpression());
     if (!facts || facts.usable !== true || facts.enabled !== true || facts.submit_disabled === true) {
       throw new Error("control_target_stale");
@@ -3175,7 +3230,9 @@ class CodexDesktopController extends CdpPageClient {
     if (expectedSubmissionKind && expectedSubmissionKind !== submissionKind) {
       throw new Error("control_target_stale");
     }
-    const action = foregroundScopedExpression(composerPrimaryActionElementExpression(submissionKind), threadID);
+    const button = composerPrimaryActionElementExpression(submissionKind);
+    const guarded = plainKey ? `(window[${JSON.stringify(plainKey)}]?.ready() ? ${button} : null)` : button;
+    const action = foregroundScopedExpression(guarded, threadID);
     const available = await this.evaluate(`Boolean(${action})`);
     if (!available) {
       throw new Error("control_target_stale");
@@ -3408,33 +3465,53 @@ class CodexDesktopController extends CdpPageClient {
       await this.attachLocalFile(localPath, name, mimeType, threadID);
       await sleep(80);
     }
+    let plainKey = "";
     if (text) {
       await checkTarget(attachments.length > 0);
-      await this.insertText(text);
-    }
-    const ready = await this.waitForComposerSendReady();
-    const previousQueueItemIDs = ready.submission_kind === "queue" ? await this.queuedMessageIDs(threadID) : null;
-    await sleep(80);
-    if (anonymous) await checkTarget(attachments.length > 0, text);
-    const attempt = { dispatched: false };
-    if (host) host.submission = attempt;
-    try {
-      const submission = await this.clickComposerPrimaryButton(ready.submission_kind, threadID);
-      attempt.dispatched = true;
-      const outcome = submission.submission_kind === "queue"
-        ? await this.waitForQueuedMessageSubmission(previousQueueItemIDs, 900, threadID, text)
-        : await this.waitForComposerSubmission();
-      await this.assertForegroundThread(threadID);
-      if (previousQueueItemIDs && payload.clientMessageID) {
-        this.queueReceipts.record(threadID, payload.clientMessageID, text, previousQueueItemIDs, outcome);
+      if (!attachments.length && /[\\.*_~\x60\[\]{}()#+!<>|:=-]/.test(text)) {
+        const key = "prism-plain-" + crypto.randomUUID();
+        const begin = `(${beginPlainSubmission})(${composerEditableElementExpression()}, ${JSON.stringify(key)})`;
+        const result = await this.evaluate(foregroundScopedExpression(begin, threadID));
+        if (result === null) throw new Error("control_target_stale");
+        if (result === "draft_stale") throw managed.failure("draft_stale");
+        if (result === true) plainKey = key;
       }
-      return outcome;
-    } catch (error) {
-      if ((!threadID && !host) || !attempt.dispatched) throw error;
-      throw Object.assign(new Error("delivery_indeterminate: 无法确认 Codex 是否已提交，请先核对原会话。", { cause: error }),
-        { code: "delivery_indeterminate" });
+    }
+    try {
+      if (text) {
+        await this.insertText(text);
+      }
+      const ready = await this.waitForComposerSendReady();
+      const previousQueueItemIDs = ready.submission_kind === "queue" ? await this.queuedMessageIDs(threadID) : null;
+      await sleep(80);
+      if (anonymous) await checkTarget(attachments.length > 0, text);
+      if (plainKey) {
+        const expected = JSON.stringify(text.replace(/\r\n/g, "\n"));
+        const matches = `window[${JSON.stringify(plainKey)}]?.matches(${composerEditableElementExpression()}, ${expected})`;
+        if (!await this.evaluate(foregroundScopedExpression(matches, threadID))) throw managed.failure("draft_stale");
+      }
+      const attempt = { dispatched: false };
+      if (host) host.submission = attempt;
+      try {
+        const submission = await this.clickComposerPrimaryButton(ready.submission_kind, threadID, plainKey);
+        attempt.dispatched = true;
+        const outcome = submission.submission_kind === "queue"
+          ? await this.waitForQueuedMessageSubmission(previousQueueItemIDs, 900, threadID, text)
+          : await this.waitForComposerSubmission();
+        await this.assertForegroundThread(threadID);
+        if (previousQueueItemIDs && payload.clientMessageID) {
+          this.queueReceipts.record(threadID, payload.clientMessageID, text, previousQueueItemIDs, outcome);
+        }
+        return outcome;
+      } catch (error) {
+        if ((!threadID && !host) || !attempt.dispatched) throw error;
+        throw Object.assign(new Error("delivery_indeterminate: 无法确认 Codex 是否已提交，请先核对原会话。", { cause: error }),
+          { code: "delivery_indeterminate" });
+      } finally {
+        if (host) delete host.submission;
+      }
     } finally {
-      if (host) delete host.submission;
+      if (plainKey) await this.evaluate(`window[${JSON.stringify(plainKey)}]?.restore()`).catch(() => {});
     }
   }
 
@@ -5332,6 +5409,7 @@ module.exports = {
     conversationHeaderEntryOptionID,
     sameConversationHeaderMenuRows,
     conversationHeaderMenuRowsExpression,
+    beginPlainSubmission,
     composerDraftContentStateSource,
     composerEditableElementExpression,
     composerContainerElementExpression,
