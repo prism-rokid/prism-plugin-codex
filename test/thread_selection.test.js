@@ -482,6 +482,7 @@ test("project creation uses the unique project-bound new-thread owner", async ()
   let clicked = "";
   controller.ensureReady = async () => {};
   controller.projectIdForCwd = async () => "local-project-42";
+  controller.evaluate = async () => "";
   controller.waitFor = async () => true;
   controller.ensureProjectExpanded = async () => ({ expanded: true, alreadyExpanded: true });
   controller.clickDomElement = async (source) => {

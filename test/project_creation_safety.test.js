@@ -298,3 +298,177 @@ test('macOS project creation leaves an already expanded row untouched', async t 
   assert.deepEqual(f.selectors, []);
   assert.deepEqual(f.clicks, []);
 });
+
+// 用真实的页内表达式验证分组开关。上层分组折叠时，项目行仍在 DOM 中，但宽高都为零。
+function sectionCreationFixture(options = {}) {
+  const { heading = 'Pinned', initiallyCollapsed = true, change = () => {} } = options;
+  let collapsed = initiallyCollapsed;
+  const clicks = [];
+  const events = [];
+  const f = modernCreationFixture();
+  const attributes = {
+    'data-app-action-sidebar-section-heading': heading,
+  };
+  const section = {
+    getAttribute(key) {
+      if (key === 'data-app-action-sidebar-section-collapsed') return String(collapsed);
+      return attributes[key] ?? null;
+    },
+    querySelectorAll(selector) { return selector === 'button[data-app-action-sidebar-section-toggle]' ? toggles : []; },
+  };
+  const toggle = {
+    disabled: false,
+    getAttribute(key) {
+      if (key === 'aria-expanded') return String(!collapsed);
+      return null;
+    },
+    hasAttribute: () => false,
+    closest: selector => selector === '[data-app-action-sidebar-section]' ? section : null,
+    getBoundingClientRect: () => ({ width: 24, height: 24 }),
+    click() {
+      collapsed = !collapsed;
+      clicks.push(collapsed ? 'collapse' : 'expand');
+      events.push(collapsed ? 'collapse' : 'expand');
+    },
+  };
+  const toggles = [toggle];
+  const rows = [f.row];
+  f.row.closest = selector => selector === '[data-app-action-sidebar-section]' ? section : null;
+  f.row.getAttribute = () => null;
+  f.row.getBoundingClientRect = () => ({ width: collapsed ? 0 : 100, height: collapsed ? 0 : 30 });
+  f.row.scrollIntoView = () => {};
+  const document = {
+    querySelector: selector => selector === '[data-app-action-sidebar-project-id="opaque-project"]' ? rows[0] : null,
+    querySelectorAll: selector => selector === '[data-app-action-sidebar-project-id="opaque-project"]'
+      || selector === '[data-app-action-sidebar-project-row]' ? rows : [],
+  };
+  f.controller.evaluate = async source => vm.runInNewContext(source, { document }, { timeout: 500 });
+  f.controller.waitFor = async source => {
+    events.push('wait');
+    assert.equal(await f.controller.evaluate(source), true, 'new-thread work must wait for its project to become visible');
+    return true;
+  };
+  f.controller.ensureProjectExpanded = async (projectId, policy) => {
+    events.push('project');
+    assert.equal(projectId, id);
+    assert.deepEqual(policy, { forCreation: true });
+    return CodexDesktopController.prototype.ensureProjectExpanded.call(f.controller, projectId, policy);
+  };
+  const select = f.controller.clickDomElement;
+  f.controller.clickDomElement = async source => {
+    events.push('new-thread');
+    assert.equal(collapsed, false, 'new-thread action must run with its own section expanded');
+    return select(source);
+  };
+  const state = { ...f, section, toggle, toggles, rows, attributes, clicks, events,
+    collapsed: () => collapsed,
+    setCollapsed: value => { collapsed = value; },
+  };
+  change(state);
+  return state;
+}
+
+for (const heading of ['Pinned', 'Projects']) {
+  test(`macOS creates in the exact ${heading} section and restores its folded state`, async t => {
+    platformFor(t, 'darwin');
+    const f = sectionCreationFixture({ heading });
+    await f.controller.startNewThreadInProject(cwd);
+    assert.equal(f.selected(), f.primary);
+    assert.deepEqual(f.clicks, ['expand', 'collapse']);
+    assert.equal(f.collapsed(), true);
+    assert.ok(f.events.indexOf('expand') < f.events.indexOf('project'));
+    assert.ok(f.events.indexOf('new-thread') < f.events.lastIndexOf('collapse'));
+  });
+}
+
+for (const failure of ['project expansion', 'row visibility timeout', 'new-thread click']) {
+  test(`macOS restores its folded section when ${failure} fails`, async t => {
+    platformFor(t, 'darwin');
+    const expected = new Error(`fixture ${failure}`);
+    const f = sectionCreationFixture();
+    if (failure === 'project expansion') f.controller.ensureProjectExpanded = async () => { throw expected; };
+    if (failure === 'row visibility timeout') f.controller.waitFor = async () => { throw expected; };
+    if (failure === 'new-thread click') f.controller.clickDomElement = async () => { throw expected; };
+    await assert.rejects(f.controller.startNewThreadInProject(cwd), error => error === expected);
+    assert.deepEqual(f.clicks, ['expand', 'collapse']);
+    assert.equal(f.collapsed(), true);
+  });
+}
+
+test('macOS preserves an already-expanded section while creating a thread', async t => {
+  platformFor(t, 'darwin');
+  const f = sectionCreationFixture({ initiallyCollapsed: false });
+  await f.controller.startNewThreadInProject(cwd);
+  assert.equal(f.selected(), f.primary);
+  assert.deepEqual(f.clicks, []);
+  assert.equal(f.collapsed(), false);
+});
+
+for (const platform of ['win32', 'linux']) {
+  test(`${platform} does not expand or restore native macOS sections`, async t => {
+    platformFor(t, platform);
+    const f = sectionCreationFixture({ initiallyCollapsed: false });
+    f.props.canStartNewThread = true;
+    await f.controller.startNewThreadInProject(cwd);
+    assert.equal(f.selected(), f.primary);
+    assert.deepEqual(f.clicks, []);
+  });
+}
+
+for (const [name, change] of Object.entries({
+  'unrelated section heading': f => { f.attributes['data-app-action-sidebar-section-heading'] = 'Recents'; },
+  'missing owning section': f => { f.row.closest = () => null; },
+  'ambiguous project rows': f => { f.rows.push({ ...f.row }); },
+  'ambiguous section toggles': f => { f.toggles.push({ ...f.toggle }); },
+  'disabled toggle': f => { f.toggle.disabled = true; },
+  'aria-disabled toggle': f => {
+    const get = f.toggle.getAttribute;
+    f.toggle.getAttribute = key => key === 'aria-disabled' ? 'true' : get(key);
+  },
+  'popup toggle': f => { f.toggle.hasAttribute = key => key === 'aria-haspopup'; },
+  'toggle owned by another section': f => { f.toggle.closest = () => ({ ...f.section }); },
+  'hidden toggle': f => { f.toggle.getBoundingClientRect = () => ({ width: 0, height: 0 }); },
+  'inconsistent expanded state': f => {
+    const get = f.toggle.getAttribute;
+    f.toggle.getAttribute = key => key === 'aria-expanded' ? 'true' : get(key);
+  },
+  'unknown collapsed state': f => {
+    const get = f.section.getAttribute;
+    f.section.getAttribute = key => key === 'data-app-action-sidebar-section-collapsed' ? 'unknown' : get(key);
+  },
+})) {
+  test(`macOS refuses to toggle ${name}`, async t => {
+    platformFor(t, 'darwin');
+    const f = sectionCreationFixture({ change });
+    await assert.rejects(f.controller.startNewThreadInProject(cwd), /codex_project_row_not_visible/);
+    assert.deepEqual(f.clicks, []);
+    assert.equal(f.collapsed(), true);
+  });
+}
+
+test('macOS does not reopen a section folded while the new-thread action runs', async t => {
+  platformFor(t, 'darwin');
+  const f = sectionCreationFixture();
+  const click = f.controller.clickDomElement;
+  f.controller.clickDomElement = async source => {
+    await click(source);
+    f.setCollapsed(true);
+  };
+  await f.controller.startNewThreadInProject(cwd);
+  assert.equal(f.selected(), f.primary);
+  assert.deepEqual(f.clicks, ['expand']);
+  assert.equal(f.collapsed(), true);
+});
+
+test('macOS does not restore a different owning section after a desktop rerender', async t => {
+  platformFor(t, 'darwin');
+  const f = sectionCreationFixture();
+  const click = f.controller.clickDomElement;
+  f.controller.clickDomElement = async source => {
+    await click(source);
+    f.attributes['data-app-action-sidebar-section-heading'] = 'Projects';
+  };
+  await f.controller.startNewThreadInProject(cwd);
+  assert.equal(f.selected(), f.primary);
+  assert.deepEqual(f.clicks, ['expand']);
+});

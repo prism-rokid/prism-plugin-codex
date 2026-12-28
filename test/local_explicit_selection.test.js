@@ -29,7 +29,8 @@ function controllerClass(platform) {
 const classes = new Map(["darwin", "linux", "win32"].map(p => [p, controllerClass(p)]));
 
 function fixture(options = {}) {
-  let foreground = options.foreground ?? SOURCE;
+  const draftOptions = options.anonymousDraft;
+  let foreground = options.foreground ?? (draftOptions ? "" : SOURCE);
   const clicks = [];
   const element = attrs => ({
     getClientRects: () => [1], closest: () => null,
@@ -46,8 +47,27 @@ function fixture(options = {}) {
     "data-app-action-sidebar-thread-selected": String(selected), ...extra,
   });
   const rows = [row(SOURCE, SOURCE, true), row(TARGET, OTHER)];
+  if (draftOptions) rows.shift();
   options.rows?.(rows, row);
   const blocker = options.blocker;
+  const editor = draftOptions ? Object.assign(element({}), {
+    value: draftOptions.text ?? "", disabled: Boolean(draftOptions.disabled),
+    matches: selector => selector.includes("textarea"), children: [],
+    querySelector: () => null,
+  }) : null;
+  const composer = draftOptions ? Object.assign(element({ "data-codex-composer": "true" }), {
+    matches: () => false,
+    querySelectorAll: selector => selector.includes("textarea") ? draftOptions.missingEditor ? [] : [editor] : [],
+    __reactFiber$fixture: { memoizedProps: {
+      browserConversationId: draftOptions.fingerprint ?? `client-new-thread:${OTHER}`,
+      onPendingThreadCreated() {}, onLocalConversationCreated() {},
+    } },
+  }) : null;
+  if (draftOptions?.missingOwner) delete composer.__reactFiber$fixture;
+  if (draftOptions?.conflictingOwner) composer.__reactFiber$fixture.return = { memoizedProps: {
+    browserConversationId: `client-new-thread:${SOURCE}`,
+    onPendingThreadCreated() {}, onLocalConversationCreated() {},
+  } };
   const document = {
     querySelectorAll(query) {
       return query.split(",").flatMap(s => {
@@ -57,12 +77,17 @@ function fixture(options = {}) {
           return [{ ...element({ "data-above-composer-conversation-id": foreground }), parentElement: element({}) }];
         }
         if (s === '[data-app-action-sidebar-thread-row]') return rows;
+        if (draftOptions && (s === '[data-codex-composer="true"]' || s === '[data-codex-composer]'
+          || s === '[data-codex-composer-root]')) return [composer];
+        if (draftOptions && (s === 'textarea' || s === '[contenteditable="true"]'
+          || s === '[contenteditable="plaintext-only"]')) return s === 'textarea' ? [editor] : [];
         if (s === blocker) return [Object.assign(element({}), { value: "unsent" })];
-        if (s.endsWith("button")) return [element({ "aria-label": "停止生成" })];
+        if (s.endsWith("button")) return !draftOptions || draftOptions.localizedStop ? [element({ "aria-label": "停止生成" })] : [];
         return [];
       });
     },
   };
+  if (draftOptions) document.querySelector = query => document.querySelectorAll(query)[0] || null;
   const Controller = classes.get(options.platform || "darwin");
   const controller = Object.create(Controller.prototype);
   controller.options = {};
@@ -133,3 +158,69 @@ test("源会话和目标相同不触发侧栏操作", async () => {
   assert.equal(result.alreadySelected, true);
   assert.deepEqual(clicks, []);
 });
+
+const draftFingerprint = `client-new-thread:${OTHER}`;
+
+test("显式 macOS 选择可从已核对的空匿名草稿切回唯一已有本地会话", async () => {
+  const { controller, clicks } = fixture({ anonymousDraft: {} });
+  const result = await controller.selectThread(TARGET, "", { explicitSelection: true, draftFingerprint });
+  assert.equal(result.selected, true);
+  assert.deepEqual(clicks, [TARGET]);
+});
+
+test("显式空草稿选择容许相同原生身份和别名的重复侧栏行", async () => {
+  const { controller, clicks } = fixture({ anonymousDraft: {}, rows: (rows, row) => rows.push(row(TARGET, OTHER)) });
+  const result = await controller.selectThread(TARGET, "", { explicitSelection: true, draftFingerprint });
+  assert.equal(result.selected, true);
+  assert.deepEqual(clicks, [TARGET]);
+});
+
+async function draftSelectionRefused(options = {}, selection = {}) {
+  const { controller, clicks } = fixture({ anonymousDraft: {}, ...options });
+  if (options.noHost) {
+    controller.hostConnection = null;
+    controller.options.getDesktopContext = () => ({ connection: {} });
+  }
+  let result;
+  try {
+    result = await controller.selectThread(TARGET, "", { explicitSelection: true, draftFingerprint, ...selection });
+  } catch (error) {
+    assert.notEqual(error.code, "ERR_ASSERTION", "拒绝不能通过触发深链接断言实现");
+    assert.match(String(error.code || error.message), /desktop_|codex_thread_|workspace|draft|not_visible|unavailable|foreground/i);
+  }
+  assert.notEqual(result?.selected, true);
+  assert.deepEqual(clicks, []);
+}
+
+for (const [name, options, selection = {}] of [
+  ["缺少草稿指纹", {}, { draftFingerprint: "" }],
+  ["草稿指纹不匹配", {}, { draftFingerprint: `client-new-thread:${SOURCE}` }],
+  ["草稿指纹格式无效", {}, { draftFingerprint: OTHER }],
+  ["隐式会话选择", {}, { explicitSelection: false }],
+  ["非 macOS Linux", { platform: "linux" }],
+  ["非 macOS Windows", { platform: "win32" }],
+  ["没有共享宿主", { noHost: true }],
+  ["匿名草稿包含正文", { anonymousDraft: { text: "保留这段尚未发送的文字" } }],
+  ["编辑器禁用", { anonymousDraft: { disabled: true } }],
+  ["缺少可读编辑器", { anonymousDraft: { missingEditor: true } }],
+  ["缺少现代草稿 owner", { anonymousDraft: { missingOwner: true } }],
+  ["现代草稿 owner 身份冲突", { anonymousDraft: { conflictingOwner: true } }],
+  ["当前仍有真实前台会话", { foreground: SOURCE }],
+  ["前台快照在读取后改变", { snapshot: SOURCE }],
+  ["侧栏仍选中了本地源会话", { rows: (rows, row) => rows.unshift(row(SOURCE, SOURCE, true)) }],
+  ["目标别名对应冲突原生身份", { rows: (rows, row) => rows.push(row(OTHER, OTHER)) }],
+  ["目标原生身份对应冲突别名", { rows: (rows, row) => rows.push(row(TARGET, TARGET)) }],
+  ["目标非本地", { rows: rows => rows[0].setAttribute("data-app-action-sidebar-thread-host-id", "remote") }],
+  ["目标禁用", { rows: rows => { rows[0].disabled = true; } }],
+  ["localized Stop", { anonymousDraft: { localizedStop: true } }],
+  ["附件", { blocker: '.composer-attachment-surface' }],
+  ["审批", { blocker: '[data-codex-approval-surface="true"]' }],
+  ["alertdialog", { blocker: '[role="alertdialog"]' }],
+  ["权限对话框", { blocker: '[role="dialog"]' }],
+  ["权限菜单", { blocker: '[role="menu"]' }],
+  ["模态界面", { blocker: '[aria-modal="true"]' }],
+  ["通用 Stop", { blocker: '[data-codex-stop-button]' }],
+  ["typing", { blocker: '.typing-indicator[data-visible="true"]' }],
+]) {
+  test(`显式空草稿选择仍拒绝${name}`, () => draftSelectionRefused(options, selection));
+}

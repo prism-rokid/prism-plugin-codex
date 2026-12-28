@@ -82,15 +82,32 @@ function emptySuggestionExpression(editor) {
   })(${editor})`;
 }
 
+// 新建后未发送的项目草稿没有正式会话 ID。只允许离开 Panel 打开且仍为空的同一份草稿。
+function verifyProjectDraftSource(fingerprint) {
+  return `
+    if (selected.length) return 'desktop_busy';
+    const composer = ${composerContainerElementExpression()};
+    ${anonymousDraftFingerprintSource()}
+    if (anonymousDraftFingerprint() !== ${JSON.stringify(fingerprint)}) return 'desktop_draft';
+    ${composerDraftContentStateSource()}
+    const draft = prismComposerDraftContentState();
+    if (!draft.composer_available || draft.composer_text.trim()) return 'desktop_draft';
+    if (draft.composer_has_attachments) return 'desktop_attachments';
+  `;
+}
+
 // Desktop 26.1218 keeps a local client alias on the row after submission.
 // Only an explicit selection between two verified local Codex conversations
 // may leave a running turn in the background. Keep all shared-host guards.
 function localCodexSelection(threadID, from) {
   const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-  if (process.platform !== "darwin" || !uuid.test(from) || !uuid.test(threadID) || from === threadID) return "null";
+  const draft = from?.draftFingerprint;
+  if (process.platform !== "darwin" || !uuid.test(threadID) || from === threadID) return "null";
+  if (draft ? !/^client-new-thread:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(draft) : !uuid.test(from)) return "null";
   return navigationExpression(threadID, `
-    const source = ${JSON.stringify(from)};
-    if (${foregroundThreadIdExpression()} !== source) return 'desktop_busy';
+    const source = ${JSON.stringify(draft ? "" : from)};
+    const currentThreadId = ${foregroundThreadIdExpression()};
+    if (currentThreadId !== source) return 'desktop_busy';
     if (nodes('[role="dialog"], [role="menu"], [aria-modal="true"]').length) return 'desktop_busy';
     const rows = nodes('[data-app-action-sidebar-thread-row]');
     const alias = el => el.getAttribute('data-app-action-sidebar-thread-id') || '';
@@ -99,7 +116,8 @@ function localCodexSelection(threadID, from) {
       && el.getAttribute('data-app-action-sidebar-thread-kind') === 'local'
       && /^local:client-new-thread:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(alias(el));
     const selected = rows.filter(el => el.getAttribute('data-app-action-sidebar-thread-selected') === 'true');
-    if (!selected.length || !selected.every(el => local(el) && native(el) === source)) return null;
+    ${draft ? verifyProjectDraftSource(draft)
+      : "if (!selected.length || !selected.every(el => local(el) && native(el) === source)) return null;"}
     const matches = rows.filter(el => native(el) === identity);
     if (!matches.length) return null;
     if (!matches.every(local) || new Set(matches.map(alias)).size !== 1
@@ -113,17 +131,18 @@ function localCodexSelection(threadID, from) {
 
 // Run the draft check and the sidebar navigation in the same renderer turn.
 function managedNavigation(threadID, from = "") {
+  const select = `const selection = ${localCodexSelection(threadID, from)}; if (selection) return selection;`;
   return `(() => {
     const visible = el => el.getClientRects().length && !el.closest('[inert],[hidden],[aria-hidden="true"]');
     const editors = document.querySelectorAll('[contenteditable="true"], [contenteditable="plaintext-only"], textarea');
     if ([...editors].some(el => visible(el) && (el.value ?? el.innerText ?? el.textContent ?? '').trim()
       && !${emptySuggestionExpression("el")})) return 'desktop_draft';
-    const selection = ${localCodexSelection(threadID, from)};
-    if (selection) return selection;
+    ${from?.draftFingerprint ? "" : select}
     // Some desktop versions expose only a localized Stop button.
     const buttons = document.querySelectorAll('[data-codex-composer-root] button, [data-thread-scroll-footer] button');
     if ([...buttons].some(el => visible(el) && /^(stop( generating| response| streaming| running| codex)?|停止(生成|运行|响应|回复)?|中断)($|\\s|[（(])/i
         .test((el.getAttribute('aria-label') || el.getAttribute('title') || '').trim()))) return 'desktop_busy';
+    ${from?.draftFingerprint ? select : ""}
     return ${codexNavigation(threadID)};
   })()`;
 }
@@ -137,6 +156,29 @@ const GOAL_EDIT_ICON_PREFIX = "M4.33496 11";
 const GOAL_PAUSE_ICON_PREFIX = "M10.625 7.91667";
 const GOAL_RESUME_ICON_PREFIX = "M7.96582 7.81836";
 const GOAL_CLEAR_ICON_PREFIX = "M10.6299 1.33496";
+
+// 在桌面页面内执行。分组折叠时项目行仍在 DOM 中，但滚动不能解除祖先的隐藏状态。
+// 只使用目标行所属分组的专用开关，不能按本地化标题或通用的 aria-expanded 猜测。
+function toggleProjectSection(projectId, restoreHeading) {
+  const rows = document.querySelectorAll('[data-app-action-sidebar-project-id=' + JSON.stringify(projectId) + ']');
+  if (rows.length !== 1) return "";
+  const section = rows[0].closest?.('[data-app-action-sidebar-section]');
+  const heading = section?.getAttribute('data-app-action-sidebar-section-heading');
+  if (heading !== "Pinned" && heading !== "Projects") return "";
+  if (restoreHeading && heading !== restoreHeading) return "";
+  const expanding = !restoreHeading;
+  if (section.getAttribute('data-app-action-sidebar-section-collapsed') !== String(expanding)) return "";
+  const toggles = section.querySelectorAll('button[data-app-action-sidebar-section-toggle]');
+  if (toggles.length !== 1) return "";
+  const toggle = toggles[0];
+  if (toggle.closest('[data-app-action-sidebar-section]') !== section
+    || toggle.disabled || toggle.getAttribute('aria-disabled') === 'true' || toggle.hasAttribute('aria-haspopup')
+    || toggle.getAttribute('aria-expanded') !== String(!expanding)) return "";
+  const rect = toggle.getBoundingClientRect();
+  if (!rect.width || !rect.height) return "";
+  toggle.click();
+  return heading;
+}
 
 // React props can retain DOM nodes, Window proxies and cyclic Fiber owners.
 // Inspect only own data properties of bounded plain-data containers: never run
@@ -1305,6 +1347,49 @@ function foregroundThreadIdExpression() {
       normalizeThreadId(marker.getAttribute('data-above-composer-conversation-id'))).filter(Boolean))];
     return threadIds.length === 1 ? threadIds[0] : '';
   })()`;
+}
+
+// 运行状态和切回会话共用同一份草稿身份读取逻辑，避免校验标准不一致。
+function anonymousDraftFingerprintSource() {
+  return `
+      const anonymousDraftFingerprint = () => {
+        if (currentThreadId || !composer) return '';
+        let fiber = null;
+        for (let node = composer; node && !fiber; node = node.parentElement) {
+          const fiberKey = Object.keys(node).find((key) => key.startsWith('__reactFiber$'));
+          fiber = fiberKey ? node[fiberKey] : null;
+        }
+        if (!fiber) return '';
+        ${projectDataSearchSource()}
+        // macOS Desktop 26.1218 exposes the anonymous draft through the
+        // new-thread owner. Its ID survives typing, unlike a DOM node.
+        if (${process.platform === "darwin"}) {
+          const ids = new Set();
+          for (let node = fiber, i = 0; node && i < 96; node = node.return, i++) {
+            const props = node.memoizedProps;
+            if (!props || typeof props !== 'object') continue;
+            try {
+              const field = key => Object.getOwnPropertyDescriptor(props, key)?.value;
+              if (typeof field('onPendingThreadCreated') !== 'function'
+                || typeof field('onLocalConversationCreated') !== 'function') continue;
+              const id = field('browserConversationId');
+              if (typeof id !== 'string' || !/^client-new-thread:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) return '';
+              ids.add(id);
+            } catch { return ''; }
+          }
+          if (ids.size) return ids.size === 1 ? [...ids][0] : '';
+        }
+        const findClientThreadID = (value) => findOwnData(value, (descriptors) => {
+          const id = descriptors.clientThreadId?.value;
+          return typeof id === 'string' ? id.trim() : '';
+        });
+        for (let index = 0; fiber && index < 64; index += 1, fiber = fiber.return) {
+          const found = findClientThreadID(fiber.memoizedProps) || findClientThreadID(fiber.memoizedState);
+          if (found) return found;
+        }
+        return '';
+      };
+  `;
 }
 
 function foregroundScopedExpression(expression, threadID) {
@@ -3422,43 +3507,7 @@ class CodexDesktopController extends CdpPageClient {
       ${approvalDOMHelpersSource()}
       const currentThreadId = ${foregroundThreadIdExpression()};
       const composer = ${composerContainerElementExpression()};
-      const anonymousDraftFingerprint = () => {
-        if (currentThreadId || !composer) return '';
-        let fiber = null;
-        for (let node = composer; node && !fiber; node = node.parentElement) {
-          const fiberKey = Object.keys(node).find((key) => key.startsWith('__reactFiber$'));
-          fiber = fiberKey ? node[fiberKey] : null;
-        }
-        if (!fiber) return '';
-        ${projectDataSearchSource()}
-        // macOS Desktop 26.1218 exposes the anonymous draft through the
-        // new-thread owner. Its ID survives typing, unlike a DOM node.
-        if (${process.platform === "darwin"}) {
-          const ids = new Set();
-          for (let node = fiber, i = 0; node && i < 96; node = node.return, i++) {
-            const props = node.memoizedProps;
-            if (!props || typeof props !== 'object') continue;
-            try {
-              const field = key => Object.getOwnPropertyDescriptor(props, key)?.value;
-              if (typeof field('onPendingThreadCreated') !== 'function'
-                || typeof field('onLocalConversationCreated') !== 'function') continue;
-              const id = field('browserConversationId');
-              if (typeof id !== 'string' || !/^client-new-thread:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) return '';
-              ids.add(id);
-            } catch { return ''; }
-          }
-          if (ids.size) return ids.size === 1 ? [...ids][0] : '';
-        }
-        const findClientThreadID = (value) => findOwnData(value, (descriptors) => {
-          const id = descriptors.clientThreadId?.value;
-          return typeof id === 'string' ? id.trim() : '';
-        });
-        for (let index = 0; fiber && index < 64; index += 1, fiber = fiber.return) {
-          const found = findClientThreadID(fiber.memoizedProps) || findClientThreadID(fiber.memoizedState);
-          if (found) return found;
-        }
-        return '';
-      };
+      ${anonymousDraftFingerprintSource()}
       const clientThreadID = anonymousDraftFingerprint();
       ${composerDraftContentStateSource()}
       const draftContent = prismComposerDraftContentState();
@@ -3909,7 +3958,7 @@ class CodexDesktopController extends CdpPageClient {
     return true;
   }
 
-  async selectThread(threadId, cwd = "", { explicitSelection = false } = {}) {
+  async selectThread(threadId, cwd = "", { explicitSelection = false, draftFingerprint = "" } = {}) {
     const normalized = String(threadId || "").trim();
     if (!normalized) {
       throw new Error("Codex thread id required");
@@ -3926,8 +3975,11 @@ class CodexDesktopController extends CdpPageClient {
     managed.check(context);
     const shared = Boolean(context?.connection || this.hostConnection);
     const requireWindowScopedSelect = shared || process.platform === "win32" || Boolean(this.pageTarget && legacyLease());
-    const from = explicitSelection && this.hostConnection && process.platform === "darwin"
-      ? await this.currentThreadId() : "";
+    let from = "";
+    if (explicitSelection && this.hostConnection && process.platform === "darwin") {
+      from = await this.currentThreadId();
+      if (!from && draftFingerprint) from = { draftFingerprint };
+    }
     const clickRow = () => {
       const pending = this.clickSidebarThreadRow(normalized, from);
       return shared ? pending : pending.catch(() => false);
@@ -4094,6 +4146,27 @@ class CodexDesktopController extends CdpPageClient {
     await this.ensureReady();
     const projectId = await this.projectIdForCwd(normalized);
     const rowScript = `(() => document.querySelector('[data-app-action-sidebar-project-id=${JSON.stringify(projectId)}]'))()`;
+    const toggleSection = (restoreHeading = "") => this.evaluate(
+      `(${toggleProjectSection.toString()})(${JSON.stringify(projectId)}, ${JSON.stringify(restoreHeading)})`,
+    );
+    const host = this.hostConnection, socket = this.ws, page = this.pageTarget;
+    const opened = process.platform === "darwin" && await toggleSection();
+    try {
+      if (opened) await this.waitFor(visibleElementScript(rowScript), DEFAULT_ACTION_TIMEOUT_MS, 50);
+      await this.clickProjectNewThread(projectId, normalized, rowScript);
+    } finally {
+      // 新建草稿和发送首条消息是两次独立请求，用户也可能放弃草稿。在本次操作内恢复。
+      if (opened && host === this.hostConnection && socket === this.ws && page === this.pageTarget) {
+        try {
+          await toggleSection(opened);
+        } catch {
+          console.error("[codex] 未能恢复项目分组折叠状态");
+        }
+      }
+    }
+  }
+
+  async clickProjectNewThread(projectId, normalized, rowScript) {
     const expansion = await this.ensureProjectExpanded(projectId, { forCreation: true });
     if (!expansion || expansion.expanded !== true) {
       throw new Error(`codex_project_row_not_visible: ${projectId}`);

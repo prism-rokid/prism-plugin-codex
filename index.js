@@ -5338,7 +5338,11 @@ async function selectCodexConversation(threadID = "") {
     const controller = await codexDesktopController();
     const alreadySelected = await controller.isThreadSelected(threadID);
     scope.signal?.throwIfAborted();
-    const selectResult = await controller.selectThread(threadID, cwd, { explicitSelection: true });
+    // 只信任本插件打开且未失效的项目草稿，桌面端点击前还会原地核验指纹和内容。
+    purgeExpiredMobileDrafts();
+    const [draft] = mobileDrafts.values();
+    const draftFingerprint = draft?.cwd && !draft.staleReported ? draft.client_thread_id : "";
+    const selectResult = await controller.selectThread(threadID, cwd, { explicitSelection: true, draftFingerprint });
     // selectThread reports that a native switch was dispatched (a sidebar row
     // click on Windows, the protocol deep link elsewhere). The only meaningful
     // success condition for a remote control is that the Codex workspace has
