@@ -171,11 +171,77 @@ function dotSurface(command, expected = {}, input = {}) {
   const readViewport = own(viewport, "getSnapshot");
   const thread = own(owner.props, "thread") || (typeof readViewport === "function" ? readViewport.call(viewport) : null);
 
+  const services = own(owner.props, "services");
+  const nativeComposer = own(services, "composer");
+  const attachmentDraft = () => typeof nativeComposer?.getAttachmentDraft === "function" ? nativeComposer.getAttachmentDraft(roomID) : null;
+  const readController = () => {
+    for (let element = editor; element; element = element.parentElement) {
+      const controller = lineage(element).map(({ props }) => own(props, "composerController"))
+        .find((candidate) => candidate?.view?.dom === editor && !candidate.view.isDestroyed);
+      if (controller) return controller;
+    }
+    return null;
+  };
+  if (["prepare_attachment_input", "remove_attachment_input", "attach", "attachment_status", "remove_attachments", "release_attachments"].includes(command)) {
+    if (!mainEditor || !input.attachmentKey) return { stage: "editor_unavailable" };
+    if (command === "remove_attachment_input") { document.getElementById(input.inputID)?.remove(); return true; }
+    if (command === "prepare_attachment_input") {
+      if (!/^[a-z0-9-]+$/iu.test(input.inputID || "")) return { stage: "attachments_unavailable" };
+      const transport = document.createElement("input");
+      transport.id = input.inputID;
+      transport.type = "file";
+      transport.multiple = true;
+      transport.hidden = true;
+      document.body.appendChild(transport);
+      return true;
+    }
+    if (command === "release_attachments") { delete editor[input.attachmentKey]; return true; }
+    const current = attachmentDraft();
+    if (!current) return { stage: "attachments_unavailable" };
+    if (command === "attach") {
+      const controller = readController();
+      if (typing || current.length || query(composer, ".composer-attachment-surface, .composer-upload").length) return { stage: "draft_attachments" };
+      if (!controller || typeof controller.eventEmitter?.emit !== "function" || !input.attachments?.length) return { stage: "attachments_unavailable" };
+      const files = [...document.getElementById(input.inputID)?.files || []];
+      if (files.length !== input.attachments.length || files.some((file, index) => file.size !== input.attachments[index].size)) return { stage: "attachments_changed" };
+      files.forEach((file, index) => {
+        const item = input.attachments[index];
+        Object.defineProperty(file, "name", { value: item.name, configurable: true });
+        if (item.mimeType !== "application/octet-stream" || !file.type) Object.defineProperty(file, "type", { value: item.mimeType, configurable: true });
+      });
+      const handle = { files, controller };
+      editor[input.attachmentKey] = handle;
+      controller.eventEmitter.emit("pasted-files", files);
+      const imported = attachmentDraft();
+      if (imported?.length === files.length && imported.every((item, index) => item.file === files[index])) {
+        handle.uploadIDs = imported.map((item) => item.upload.id);
+      }
+      return true;
+    }
+    const handle = editor[input.attachmentKey];
+    if (!handle || handle.controller !== readController()) return { stage: "attachments_changed" };
+    const ours = current.filter((item) => handle.uploadIDs ? handle.uploadIDs.includes(item.upload.id) : handle.files.includes(item.file));
+    if (command === "remove_attachments") {
+      if (typeof nativeComposer.removeUpload !== "function") return { stage: "attachments_unavailable" };
+      for (const item of ours) nativeComposer.removeUpload(item.upload.id);
+      delete editor[input.attachmentKey];
+      return true;
+    }
+    if (current.length !== ours.length || current.length > handle.files.length ||
+        ours.some((item, index) => handle.uploadIDs ? item.upload.id !== handle.uploadIDs[index] : item.file !== handle.files[index])) return { stage: "attachments_changed" };
+    if (ours.length !== handle.files.length) return { ready: false, fileIds: [] };
+    if (!handle.uploadIDs) handle.uploadIDs = ours.map((item) => item.upload.id);
+    if (ours.some((item) => item.upload.status === "failed")) return { stage: "attachment_upload_failed" };
+    const ready = ours.every((item) => item.upload.status === "complete" && str(item.upload.fileId));
+    return { ready, fileIds: ready ? ours.map((item) => item.upload.fileId) : [] };
+  }
+
   if (["fill", "preflight", "send", "restore_draft"].includes(command)) {
     if (!mainEditor) return { stage: "editor_unavailable" };
     const readDraft = () => editor.value ?? editor.innerText ?? editor.textContent ?? "";
     const focused = () => editor === document.activeElement || editor.contains(document.activeElement);
-    const hasAttachments = () => query(composer, ".composer-attachment-surface").length > 0 ||
+    const hasAttachments = () => query(composer, ".composer-attachment-surface, .composer-upload").length > 0 ||
+      Boolean(attachmentDraft()?.length) ||
       [...composer.querySelectorAll('input[type="file"]')].some((node) => node.files?.length);
 
     function writeDraft(text, replacing) {
@@ -211,11 +277,7 @@ function dotSurface(command, expected = {}, input = {}) {
       if (!input.plainKey || norm(previousDraft)) return null;
       // ProseMirror creates the editable below the React host. Accept only
       // a controller whose current view actually owns this bound editor.
-      let controller;
-      for (let element = editor; element && !controller; element = element.parentElement) {
-        controller = lineage(element).map(({ props }) => own(props, "composerController"))
-          .find((candidate) => candidate?.view?.dom === editor);
-      }
+      const controller = readController();
       if (!controller || controller.plainTextMode !== false || controller.persistedTextFormat !== "markdown" ||
           typeof controller.setPlainTextMode !== "function" || typeof controller.getPersistedText !== "function" ||
           typeof controller.getPlainText !== "function" || typeof controller.setText !== "function") return null;
@@ -229,7 +291,7 @@ function dotSurface(command, expected = {}, input = {}) {
         delete editor[key];
         if (!view.isDestroyed && controller.view === view && controller.plainTextMode) controller.setPlainTextMode(false);
       };
-      const timer = setTimeout(restore, 15000);
+      const timer = setTimeout(restore, input.hasAttachments ? 120000 : 15000);
       try {
         controller.setPlainTextMode(true);
         controller.setText(input.text);
@@ -259,7 +321,13 @@ function dotSurface(command, expected = {}, input = {}) {
       return writeDraft(input.previousDraft, Boolean(draft)) === true ? "restored" : "unavailable";
     }
     if (typing) return { stage: "reply_in_progress" };
-    if (hasAttachments()) return { stage: "draft_attachments" };
+    if (hasAttachments()) {
+      const handle = input.attachmentKey && editor[input.attachmentKey];
+      const current = attachmentDraft();
+      if (!handle || !current || current.length !== handle.files.length ||
+          current.some((item, index) => item.upload.id !== handle.uploadIDs?.[index] || item.upload.status !== "complete" ||
+            item.upload.fileId !== input.fileIds?.[index])) return { stage: "draft_attachments" };
+    } else if (input.attachmentKey) return { stage: "attachments_changed" };
     if (command === "fill") {
       const plain = fillPlain(draft);
       if (plain) return plain;
@@ -288,7 +356,6 @@ function dotSurface(command, expected = {}, input = {}) {
     return true;
   }
 
-  const services = own(owner.props, "services");
   const handoffStore = own(own(services, "typing"), "handoff");
   const handoffRead = own(handoffStore, "getSnapshot");
   const handoff = typeof handoffRead === "function" ? handoffRead.call(handoffStore) : null;
@@ -319,9 +386,14 @@ function dotSurface(command, expected = {}, input = {}) {
     if (!roles.has(role) || own(native, "deletedAt")) continue;
     const delivery = own(messageOwner.props, "deliveryState") ?? own(native, "deliveryState");
     const sender = str(own(native, "senderAeonId"));
-    const text = str(own(native, "text") || own(native, "preview"));
+    const nativeText = own(native, "text");
+    const text = typeof nativeText === "string" ? nativeText : str(own(native, "preview"));
     messages.push({
       id, role, text: text.slice(0, 32000), truncated: text.length > 32000,
+      attachments: Array.isArray(own(native, "attachments")) ? native.attachments.map((item) => ({
+        fileId: str(own(item, "fileId")), name: str(own(item, "name")),
+        mimeType: str(own(item, "mime")) || str(own(item, "mimeType")),
+      })) : [],
       self: own(native, "self") === true, dot: sender === dotID,
       confirmed: delivery === "" && own(native, "storageConfirmed") !== false,
       requestID: str(own(native, "requestId")), replyTo: str(own(own(native, "replyTo"), "messageId")),

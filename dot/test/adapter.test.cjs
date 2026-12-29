@@ -603,3 +603,90 @@ test("Dot never decodes a user's intentional escapes when the stored text matche
   await assert.rejects(wrong.adapter.send(wrong.session, { PrismMessageID: "user-slash", Text: "hw\\.model" }),
     { code: "delivery_indeterminate" });
 });
+
+test("Dot confirms text plus attachments and pure attachments only against the uploaded native file IDs", async () => {
+  for (const text of ["", "read this file"]) {
+    const f = fixture(state(), { async send(_scope, value, markSubmitted, assertReady, attachments) {
+      assertReady(f.get());
+      assert.equal(attachments[0].Name, "note.txt");
+      markSubmitted({ ...f.get(), submittedAttachments: ["native-file"] });
+      f.set(state({ messages: [...f.get().messages, row("attached", value, { attachments: [{ fileId: "native-file" }] })] }));
+    } });
+    const message = { PrismMessageID: "attachment", Text: text, Attachments: [{ Name: "note.txt", LocalPath: "/tmp/note.txt" }] };
+    assert.equal((await f.adapter.send(f.session, message)).NativeMessageID, "attached");
+    assert.equal((await f.adapter.send(f.session, message)).NativeMessageID, "attached");
+  }
+  for (const attachments of [[], [{ fileId: "other-file" }], [{ fileId: "native-file" }, { fileId: "extra" }]]) {
+    const f = fixture(state(), { async send(_scope, value, markSubmitted) {
+      markSubmitted({ ...f.get(), submittedAttachments: ["native-file"] });
+      f.set(state({ messages: [...f.get().messages, row("wrong-attachment", value, { attachments })] }));
+    } });
+    const message = { PrismMessageID: "attachment", Text: "read this", Attachments: [{ Name: "note.txt" }] };
+    await assert.rejects(f.adapter.send(f.session, message), { code: "delivery_indeterminate" });
+    await assert.rejects(f.adapter.send(f.session, message), { code: "delivery_indeterminate" });
+  }
+});
+
+test("desktop imports once, waits for upload, reserves after readiness and retains uncertain submitted files", async (t) => {
+  const { mkdtemp, writeFile, rm } = require("node:fs/promises");
+  const path = require("node:path");
+  const dir = await mkdtemp(path.join(require("node:os").tmpdir(), "dot-upload-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const LocalPath = path.join(dir, "000-file.txt");
+  await writeFile(LocalPath, "test");
+  const calls = [];
+  let failed = false;
+  let pending = true;
+  const lease = { phase: "ready", target_id: "target-1", dot_id: "dot-1", room_id: "room-1", cdp_origin: "http://127.0.0.1:9999" };
+  t.mock.method(globalThis, "fetch", async () => ({ ok: true, json: async () => [{ id: "target-1", type: "page", url: "app://-/index.html", webSocketDebuggerUrl: "ws://127.0.0.1:9999/devtools/page/target-1" }] }));
+  const backend = createDesktopBackend({ CdpPageClient: class {
+    async send(method, params) {
+      calls.push(method);
+      if (method === "DOM.getDocument") return { root: { nodeId: 1 } };
+      if (method === "DOM.querySelector") return { nodeId: 2 };
+      assert.deepEqual(params.files, [LocalPath]);
+      return {};
+    }
+    async connectToPage() {}
+    async close() {}
+    async evaluate(script) {
+      const phase = script.match(/\)\("([a-z_]+)"/u)[1];
+      calls.push(phase);
+      if (phase === "inspect" || phase === "inspect_status") return state();
+      if (phase === "fill") return { previousDraft: "saved draft", writtenDraft: "test" };
+      if (phase === "attachment_status") {
+        if (failed) return { stage: "attachment_upload_failed" };
+        if (pending) { pending = false; return { ready: false, fileIds: [] }; }
+        return { ready: true, fileIds: ["uploaded-file"] };
+      }
+      if (phase === "send") throw new Error("CDP connection lost after click");
+      if (phase === "restore_draft") return "restored";
+      return true;
+    }
+  }, PluginAdapterError, readDotWindowLease: () => lease, withDesktopHostLock: (operation) => operation() });
+  const send = () => backend.send({ dotID: "dot-1", roomID: "room-1" }, "test", (before) => {
+    assert.deepEqual(before.submittedAttachments, ["uploaded-file"]);
+    calls.push("reserve");
+  }, () => calls.push("ready"), [{ LocalPath, Name: "file.txt", MimeType: "text/plain" }]);
+  await assert.rejects(send(), /connection lost/u);
+  assert.deepEqual(calls, ["inspect_status", "inspect", "ready", "fill", "prepare_attachment_input", "DOM.getDocument", "DOM.querySelector", "DOM.setFileInputFiles", "attach", "attachment_status", "attachment_status", "inspect", "ready", "preflight", "reserve", "send", "remove_attachment_input", "release_attachments", "restore_draft"]);
+  calls.length = 0;
+  failed = true;
+  await assert.rejects(send(), { code: "dot_attachment_upload_failed" });
+  assert.deepEqual(calls, ["inspect_status", "inspect", "ready", "fill", "prepare_attachment_input", "DOM.getDocument", "DOM.querySelector", "DOM.setFileInputFiles", "attach", "attachment_status", "remove_attachment_input", "remove_attachments", "restore_draft"]);
+});
+
+test("Dot history keeps attachment-only turns without disclosing upload identifiers or paths", async () => {
+  const f = fixture(state({ messages: [row("files-only", "", { attachments: [
+    { name: "/private/tmp/note.txt", fileId: "private-id", mimeType: "text/plain" },
+    { name: "photo.png", fileId: "private-id2", mimeType: "image/png" },
+    { name: "https://example.com/secret?signature=private", fileId: "private-id3" },
+  ] })] }));
+  const [record] = await yieldAll(f.adapter.readHistoryStream(f.session, { limit: 1 }));
+  const message = record.turn.messages[0];
+  assert.equal(message.Content, "");
+  assert.deepEqual(message.Metadata.attachments, [
+    { name: "note.txt", kind: "file" }, { name: "photo.png", kind: "image" }, { name: "file", kind: "file" },
+  ]);
+  assert.doesNotMatch(JSON.stringify(record), /private|tmp|signature/);
+});

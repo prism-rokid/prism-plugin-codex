@@ -1,13 +1,14 @@
 "use strict";
 
 const { setTimeout: delay } = require("node:timers/promises");
+const { prepareAttachments } = require("./attachments.cjs");
 const { expression } = require("./surface.cjs");
 const { randomUUID } = require("node:crypto");
 
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
-const SEND_ACTIONS = new Set(["fill", "preflight", "send"]);
+const SEND_ACTIONS = new Set(["fill", "preflight", "send", "attach", "prepare_attachment_input"]);
 const SEND_FAILURE_STAGES = new Set(["editor_unavailable", "reply_in_progress", "draft_attachments", "editor_not_focused",
-  "insertion_rejected", "draft_mismatch", "send_button_unavailable"]);
+  "insertion_rejected", "draft_mismatch", "send_button_unavailable", "attachments_unavailable", "attachments_changed", "attachment_upload_failed"]);
 
 function targetSocket(lease, targets) {
   const origin = new URL(lease.cdp_origin);
@@ -148,7 +149,15 @@ function createDesktopBackend({ CdpPageClient, PluginAdapterError, readDotWindow
         if (command === "inspect") result.targetID = lease.target_id;
         return result;
       };
-      return await operation({ state, call, assertCurrentLease });
+      const setFiles = async (inputID, files) => {
+        await assertCurrentLease();
+        const dom = await rendererCommand("file_document", () => page.send("DOM.getDocument", {}));
+        const node = await rendererCommand("file_input", () => page.send("DOM.querySelector", { nodeId: dom.root.nodeId, selector: `#${inputID}` }));
+        if (!node.nodeId) throw fail("dot_attachment_upload_failed", "The native Dot attachment transport could not be identified.");
+        await assertCurrentLease();
+        await rendererCommand("file_transfer", () => page.send("DOM.setFileInputFiles", { nodeId: node.nodeId, files }));
+      };
+      return await operation({ state, call, assertCurrentLease, setFiles });
     } finally {
       await page.close();
     }
@@ -208,8 +217,9 @@ function createDesktopBackend({ CdpPageClient, PluginAdapterError, readDotWindow
       return state;
     },
 
-    send(expected, text, markSubmitted, assertReady) {
-      return withDesktopHostLock(() => withPage(async ({ state, call, assertCurrentLease }) => {
+    async send(expected, text, markSubmitted, assertReady, attachments = []) {
+      const files = await prepareAttachments(attachments, fail);
+      return withDesktopHostLock(() => withPage(async ({ state, call, assertCurrentLease, setFiles }) => {
         const check = () => {
           assertReady(state);
           if (state.typing) throw fail("dot_send_unavailable", "Dot is still replying.");
@@ -228,10 +238,25 @@ function createDesktopBackend({ CdpPageClient, PluginAdapterError, readDotWindow
           state = await call("inspect");
           check();
         }
-        const draft = await call("fill", { text, plainKey: "prism-dot-" + randomUUID() });
+        const draft = await call("fill", { text, hasAttachments: Boolean(files.length), plainKey: "prism-dot-" + randomUUID() });
         const input = { text, plainKey: draft.plainKey };
+        if (files.length) { input.attachmentKey = "prism-dot-files-" + randomUUID(); input.inputID = "prism-dot-input-" + randomUUID(); }
         let submitted = false;
         try {
+          if (files.length) {
+            await call("prepare_attachment_input", input);
+            await setFiles(input.inputID, files.map((file) => file.localPath));
+            await call("attach", { ...input, attachments: files });
+            const deadline = Date.now() + 60000;
+            for (;;) {
+              const status = await call("attachment_status", input);
+              if (status.stage) throw fail("dot_attachment_upload_failed", `The Dot attachment upload could not be verified (${status.stage}).`);
+              if (status.ready) { input.fileIds = status.fileIds; break; }
+              if (Date.now() >= deadline) throw fail("dot_attachment_upload_failed", "The Dot attachment upload timed out before submission.");
+              await delay(200);
+            }
+          }
+          if (files.length) { state = await call("inspect"); check(); }
           for (let attempt = 0; ; attempt++) {
             try {
               await call("preflight", input);
@@ -241,10 +266,14 @@ function createDesktopBackend({ CdpPageClient, PluginAdapterError, readDotWindow
               await delay(100);
             }
           }
-          markSubmitted(state);
+          markSubmitted(files.length ? { ...state, submittedAttachments: input.fileIds } : state);
           submitted = true;
           await call("send", input);
         } finally {
+          // A submitted message may still be consuming its attachments. Never
+          // remove those until the native send outcome has been established.
+          if (input.inputID) await call("remove_attachment_input", input).catch(() => {});
+          if (input.attachmentKey) await call(submitted ? "release_attachments" : "remove_attachments", input).catch(() => {});
           if (draft.plainKey || !submitted || draft.previousDraft.trim()) {
             for (let attempt = 0; attempt < 8; attempt++) {
               if (attempt) await delay(100);

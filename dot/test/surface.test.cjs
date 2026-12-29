@@ -95,9 +95,12 @@ function fixture({
       return true;
     },
   };
-  const context = vm.createContext({ document, setTimeout, clearTimeout });
+  const transports = new Map();
+  document.getElementById = (id) => transports.get(id);
+  document.body = { appendChild(element) { transports.set(element.id, element); element.remove = () => transports.delete(element.id); } };
+  const context = vm.createContext({ document, setTimeout, clearTimeout, File, atob, Uint8Array });
   return { call: (command, expected, input) => vm.runInContext(expression(command, expected, input), context),
-    clicked: () => clicked, editor, owner, button, insertions };
+    clicked: () => clicked, editor, owner, button, insertions, transports };
 }
 
 test("Dot replaces a draft only in the bound room and restores it without overwriting newer edits", () => {
@@ -306,4 +309,70 @@ test("Dot aborts changed, expired or re-serialized documents without clicking or
     if (edited) assert.equal(f.editor.innerText, "user just typed");
     assert.equal(f.controller.plainTextMode, false);
   }
+});
+
+function attachmentEditor() {
+  const f = markdownEditor();
+  const uploads = [];
+  f.owner.memoizedProps.services = { composer: {
+    getAttachmentDraft(id) { assert.equal(id, "room-1"); return uploads; },
+    removeUpload(id) { const index = uploads.findIndex((entry) => entry.upload.id === id); if (index >= 0) uploads.splice(index, 1); },
+  } };
+  f.controller.eventEmitter = { emit(event, files) {
+    assert.equal(event, "pasted-files");
+    files.forEach((file, index) => uploads.push({ file, upload: { id: `upload-${index}`, status: "queued" } }));
+  } };
+  return { ...f, uploads };
+}
+const uploadInput = { text: "", inputID: "dot-test-input", attachmentKey: "prism-files-test", attachments: [
+  { name: "测试.txt", mimeType: "text/plain", size: 3, data: Buffer.from("abc").toString("base64") },
+  { name: "photo.png", mimeType: "image/png", size: 3, data: Buffer.from([1, 2, 3]).toString("base64") },
+] };
+
+test("native Dot Files upload through the current event emitter and only complete exact files can submit", async () => {
+  const f = attachmentEditor();
+  const draft = f.call("fill", room, { text: "", plainKey: "upload-plain", hasAttachments: true });
+  const input = { ...uploadInput, plainKey: draft.plainKey };
+  f.call("prepare_attachment_input", room, input);
+  f.transports.get(input.inputID).files = input.attachments.map((item) => new File([Buffer.from(item.data, "base64")], "000-name"));
+  assert.equal(f.call("attach", room, input), true);
+  assert.equal(f.uploads[0].file.name, "测试.txt");
+  assert.equal(f.uploads[0].file.type, "text/plain");
+  assert.equal(await f.uploads[0].file.text(), "abc");
+  assert.equal(f.call("attachment_status", room, input).ready, false);
+  assert.equal(f.call("preflight", room, input).stage, "draft_attachments");
+  f.uploads.forEach((entry, index) => Object.assign(entry.upload, { status: "complete", fileId: `file-${index}` }));
+  // Native image preparation may replace the File while retaining its upload ID.
+  f.uploads[1].file = new File(["prepared"], "photo.png", { type: "image/png" });
+  const status = f.call("attachment_status", room, input);
+  input.fileIds = status.fileIds;
+  assert.equal(status.ready, true);
+  assert.equal(f.call("preflight", room, input), true);
+  f.uploads[0].upload.fileId = "different-file";
+  assert.equal(f.call("send", room, input).stage, "draft_attachments");
+  assert.equal(f.clicked(), 0);
+  f.uploads[0].upload.fileId = "file-0";
+  assert.equal(f.call("send", room, input), true);
+  assert.equal(f.clicked(), 1);
+  f.uploads.length = 0;
+  f.call("release_attachments", room, input);
+  f.call("restore_draft", room, { ...draft, submitted: true });
+});
+
+test("Dot never imports over native attachments and cleans up only the files it imported", () => {
+  const f = attachmentEditor();
+  const native = { file: new File(["native"], "native.txt"), upload: { id: "native", status: "complete", fileId: "native-file" } };
+  f.uploads.push(native);
+  assert.equal(f.call("attach", room, uploadInput).stage, "draft_attachments");
+  assert.equal(f.call("fill", room, { text: "message" }).stage, "draft_attachments");
+  f.uploads.length = 0;
+  f.call("prepare_attachment_input", room, uploadInput);
+  f.transports.get(uploadInput.inputID).files = uploadInput.attachments.map((item) => new File([Buffer.from(item.data, "base64")], "000-name"));
+  assert.equal(f.call("attach", room, uploadInput), true);
+  f.uploads[0].upload.status = "failed";
+  assert.equal(f.call("attachment_status", room, uploadInput).stage, "attachment_upload_failed");
+  f.uploads.push(native);
+  assert.equal(f.call("attachment_status", room, uploadInput).stage, "attachments_changed");
+  assert.equal(f.call("remove_attachments", room, uploadInput), true);
+  assert.deepEqual(f.uploads, [native]);
 });

@@ -53,9 +53,24 @@ function scopeFor(session, error) {
   throw error("dot_session_invalid", "The request does not identify a bound Dot conversation.");
 }
 
+function attachmentMetadata(row) {
+  const attachments = (row.attachments || []).map((item) => {
+    const image = /^image\//iu.test(item.mimeType);
+    const raw = toText(item.name);
+    const name = /^(?:https?:|data:|blob:)/iu.test(raw) ? "" : raw.split(/[\\/]/u).at(-1);
+    return {
+      name: name && !/[\x00-\x1f\x7f]/u.test(name) ? name : image ? "image" : "file",
+      kind: image ? "image" : "file",
+    };
+  });
+  return attachments.length ? { attachments } : undefined;
+}
+
 function messageEntry(row) {
+  const metadata = attachmentMetadata(row);
   return {
     ID: row.id, Role: row.dot ? "assistant" : row.role, Type: "text", Content: row.text,
+    ...(metadata ? { Metadata: metadata } : {}),
     Status: "completed", CreatedAt: wireDate(row.createdAt), UpdatedAt: wireDate(row.updatedAt) || wireDate(row.createdAt),
   };
 }
@@ -119,6 +134,9 @@ function acceptedRow(state, initial, text, submittedAt) {
   if (newSelf.length !== 1) return null;
   const [row] = newSelf;
   if (!row.id || row.dot || row.role !== "user" || row.truncated) return null;
+  const expectedFiles = initial.submittedAttachments || [];
+  const actualFiles = row.attachments || [];
+  if (expectedFiles.length !== actualFiles.length || expectedFiles.some((id, index) => id !== actualFiles[index]?.fileId)) return null;
   return normalize(row.text) === text || unescapeNativeText(row.text) === text ? row : null;
 }
 
@@ -353,7 +371,8 @@ function createDotAdapter({ backend, PluginAdapterError, ledger, settings = {} }
               const run = [...runs.values()].find((candidate) => candidate.scopeKey === key &&
                 (candidate.runID === row.id || candidate.final?.id === row.id));
               if (!run) yield event(row.dot ? "message.assistant.completed" : "message.user.accepted", "completed", `dot-message:${digest([row.id, row.updatedAt, row.text])}`,
-                "Dot conversation changed.", { native_session: nativePayload, message_id: row.id, role: row.dot ? "assistant" : "user", text: row.text });
+                "Dot conversation changed.", { native_session: nativePayload, message_id: row.id, role: row.dot ? "assistant" : "user",
+                  text: row.text, ...attachmentMetadata(row) });
             }
           }
         }
@@ -423,10 +442,9 @@ function createDotAdapter({ backend, PluginAdapterError, ledger, settings = {} }
 
     async send(session, message) {
       const scope = scopeFor(session, failure);
-      if (message.Attachments?.length) throw failure("dot_attachments_unavailable", "Dot attachment sending is unavailable.");
       const requestID = toText(message.PrismMessageID);
       const text = normalize(message.Text);
-      if (!requestID || !text || text.length > 32000) throw failure("dot_message_invalid", "The Dot message is empty or exceeds the supported size.");
+      if (!requestID || (!text && !message.Attachments?.length) || text.length > 32000) throw failure("dot_message_invalid", "The Dot message is empty or exceeds the supported size.");
       const key = scopeKey(scope);
       const requestKey = `${key}:${requestID}`;
       const saved = ledger?.lookup(key, requestID);
@@ -455,7 +473,7 @@ function createDotAdapter({ backend, PluginAdapterError, ledger, settings = {} }
             if ([...runs.values()].some((run) => run.scopeKey === key && awaitingReplyStart(run))) {
               throw failure("dot_busy", "Dot just accepted the previous message. Please retry in a moment.");
             }
-          });
+          }, message.Attachments || []);
         } catch (error) {
           if (!initial) throw error;
           unconfirmedReason = "submit acknowledgement unavailable";
