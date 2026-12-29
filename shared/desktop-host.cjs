@@ -61,7 +61,10 @@ function navigationExpression(identity, steps) {
     const busy = nodes('[data-codex-approval-surface="true"], [role="alertdialog"], [data-codex-stop-button], .typing-indicator[data-visible="true"]');
     if (busy.length) return 'desktop_busy';
     // A sidebar switch leaves text drafts to the native conversation.
-    if (nodes('.composer-attachment-surface').length) return 'desktop_attachments';
+    // The transcript reuses the native attachment pill. Only a pending
+    // attachment should prevent leaving the current conversation.
+    if (nodes('.composer-attachment-surface').some(el =>
+      !el.closest('[data-history-message-id],[data-turn-transcript]'))) return 'desktop_attachments';
     const openSidebar = () => {
       const triggers = nodes('[data-app-shell-sidebar-trigger][aria-expanded="false"]')
         .filter((el) => !el.disabled && el.getAttribute('aria-disabled') !== 'true');

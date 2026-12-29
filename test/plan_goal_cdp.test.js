@@ -53,26 +53,29 @@ function goalSpan(text, children = []) {
   });
 }
 
-function activeGoalCard(objective = "Ship release", { includeEdit = true, wrappedSummary = false } = {}) {
-  const goalIcon = goalPathElement("M9.96861 1.91681 current-goal");
+function activeGoalCard(objective = "Ship release", { includeEdit = true, wrappedSummary = false, iconPath = "M9.96861 1.91681 current-goal", nativeStatus = "", lifecycle = "pause" } = {}) {
+  const goalIcon = goalPathElement(iconPath);
   const summarySpans = [
     goalSpan("Running"),
     { ...goalSpan(`${objective} dot`, [goalSpan(" dot ")]), childNodes: [{ nodeType: 3, nodeValue: objective }] },
     goalSpan("2m"),
   ];
   const summary = wrappedSummary
-    ? goalButton("M9.96861 1.91681 summary", [{ tagName: "SPAN", children: [] }, { tagName: "DIV", children: summarySpans }])
+    ? goalButton(iconPath, [{ tagName: "SPAN", children: [] }, { tagName: "DIV", children: summarySpans }])
     : goalButton("", summarySpans);
   const clear = goalButton("M10.6299 1.33496 clear");
   const pause = goalButton("M10.625 7.91667 pause");
   const edit = goalButton("M4.33496 11 edit");
-  const controls = [summary, clear, pause];
+  const controls = [summary, clear];
+  if (lifecycle === "pause") controls.push(pause);
+  if (lifecycle === "resume") controls.push(goalButton("M7.96582 7.81836 resume"));
   if (includeEdit) controls.push(edit);
   const row = visibleElement({
     tagName: "DIV",
     children: [],
     querySelectorAll: (selector) => selector === "button" ? controls : [],
   });
+  if (nativeStatus) row.__reactFiber$fixture = { memoizedProps: { goal: { status: nativeStatus, objective } } };
   const leading = visibleElement({ tagName: "DIV", parentElement: row, querySelectorAll: () => [] });
   goalIcon.parentElement = leading;
   return { goalIcon, row };
@@ -150,7 +153,9 @@ test("Goal submission targets only the unique Goal action inside the composer", 
   assert.match(expression, /submitButtonMode/);
   assert.match(expression, /isResponseInProgress/);
   assert.match(expression, /isQueueingEnabled/);
-  assert.match(expression, /candidates\.length === 1/);
+  assert.match(expression, /actionCandidates\.length !== 1/);
+  assert.match(expression, /goal\?\.active/);
+  assert.match(expression, /goal\.draft\.trim/);
   assert.doesNotMatch(expression, /明确目标|Set Goal|sendCurrentComposer|GOAL_ICON_PREFIX/);
 });
 
@@ -203,4 +208,115 @@ test("goal clear ignores a transient unmounted card and returns the settled snap
   controller.goalPlanState = async () => ({ goal: states.shift() || paused });
   assert.equal(await controller.controlGoal("goal.clear"), absent);
   assert.equal(states.length, 0);
+});
+
+for (const iconPath of ["M8 0.8125c0.2875 target-light-16", "M10 1c0.35938 target-light-20"]) {
+  test(`modern Goal icon ${iconPath.split(" ").slice(0, 2).join(" ")} retains wrapped objective and lifecycle`, () => {
+    const state = readGoalPlanState([], activeGoalCard("Modern objective", { iconPath, wrappedSummary: true }));
+    assert.equal(state.goal.status, "running");
+    assert.equal(state.goal.objective, "Modern objective");
+    assert.equal(state.goal.actions.pause, true);
+    assert.equal(state.goal.actions.clear, true);
+  });
+}
+
+for (const nativeStatus of ["active", "paused", "blocked", "usageLimited", "budgetLimited", "complete"]) {
+  test(`native Goal status ${nativeStatus} projects to the supported remote contract`, () => {
+    const lifecycle = nativeStatus === "active" ? "pause" : ["paused", "blocked", "usageLimited"].includes(nativeStatus) ? "resume" : "";
+    const state = readGoalPlanState([], activeGoalCard("Durable objective", { nativeStatus, lifecycle, includeEdit: false, wrappedSummary: true }));
+    assert.equal(state.goal.native_status, nativeStatus);
+    assert.equal(state.goal.status, nativeStatus === "active" ? "running" : "paused");
+    assert.equal(state.goal.objective, "Durable objective");
+    assert.equal(state.goal.actions.pause, lifecycle === "pause");
+    assert.equal(state.goal.actions.resume, lifecycle === "resume");
+    assert.equal(state.goal.actions.clear, true);
+    const { __test: adapterTest } = require("../index.js");
+    const detail = adapterTest.goalDetailFromRuntime({ goal: state.goal });
+    assert.equal(detail.status, state.goal.status);
+    assert.equal(detail.actions.some(action => action.id === "goal.set"), false);
+    assert.equal(detail.actions.some(action => action.id === "goal.clear"), true);
+    assert.equal(detail.actions.some(action => action.id === "goal.pause"), lifecycle === "pause");
+    assert.equal(detail.actions.some(action => action.id === "goal.resume"), lifecycle === "resume");
+  });
+}
+
+test("an existing Goal with no lifecycle control is retained as inactive, never reported running", () => {
+  const state = readGoalPlanState([], activeGoalCard("Completed objective", { lifecycle: "" }));
+  assert.equal(state.goal.status, "paused");
+  assert.equal(state.goal.objective, "Completed objective");
+  assert.equal(state.goal.actions.pause, false);
+  assert.equal(state.goal.actions.resume, false);
+});
+
+test("Goal state never invokes a React owner getter while reading native status", () => {
+  let getterCalls = 0;
+  const fixture = activeGoalCard("Inactive objective", { lifecycle: "" });
+  fixture.row.__reactFiber$fixture = { memoizedProps: Object.defineProperty({}, "goal", { get() { getterCalls += 1; throw new Error("must not read getter"); } }) };
+  const state = readGoalPlanState([], fixture);
+  assert.equal(getterCalls, 0);
+  assert.equal(state.goal.status, "paused");
+  assert.equal(state.goal.native_status, undefined);
+});
+
+test("ambiguous native Goal owners do not project either private status", () => {
+  const fixture = activeGoalCard("Visible objective", { nativeStatus: "complete" });
+  fixture.row.__reactFiber$fixture.return = { memoizedProps: { goal: { status: "paused", objective: "Other objective" } } };
+  const state = readGoalPlanState([], fixture);
+  assert.equal(state.goal.native_status, undefined);
+  assert.equal(state.goal.objective, "Visible objective");
+  assert.equal(state.goal.status, "running");
+});
+
+function goalEditorFixture() {
+  const editor = visibleElement({
+    matches: () => true, closest: () => null, getAttribute: () => null,
+    querySelectorAll: () => [], innerText: "test goal",
+  });
+  const native = { view: { dom: editor }, getText: () => editor.innerText };
+  const mode = { isGoalMode: true, hasGoal: true, onClearGoal() {} };
+  editor.__reactFiber$test = { memoizedProps: { composerController: native }, return: { memoizedProps: mode } };
+  const turn = { serverInProgress: false, hasMessageContent: true, transitionBlocksSubmit: false };
+  const props = { isLoading: false, disabled: false, ariaLabel: "opaque", Icon: {}, onClick() {} };
+  const button = visibleElement({
+    getAttribute: () => null, hasAttribute: () => false,
+    __reactFiber$test: { memoizedProps: props, return: { memoizedProps: { turn, submitDisabled: false } } },
+  });
+  const root = visibleElement({ querySelectorAll: selector =>
+    selector.includes("contenteditable") ? [editor] :
+    selector.includes("button") || selector.includes("data-composer-navigation-target") ? [button] : [] });
+  editor.parentElement = root;
+  const document = { querySelectorAll: selector =>
+    selector.includes("data-codex-composer-root") ? [root] :
+    selector.includes("data-codex-composer") ? [editor] : [] };
+  return { editor, button, turn, mode, props, submit: () =>
+    vm.runInNewContext(__test.goalComposerSubmitElementExpression("test goal"), { document }) };
+}
+
+test("Goal submit requires current native mode, unchanged objective and a real send button", () => {
+  const f = goalEditorFixture();
+  assert.equal(f.submit(), f.button);
+  f.mode.isGoalMode = false;
+  assert.equal(f.submit(), null);
+  f.mode.isGoalMode = true;
+  f.editor.innerText = "changed";
+  assert.equal(f.submit(), null);
+  f.editor.innerText = "test goal";
+  f.props.voiceStart = true;
+  assert.equal(f.submit(), null);
+  delete f.props.voiceStart;
+  f.turn.serverInProgress = true;
+  assert.equal(f.submit(), null);
+});
+
+test("Goal rejects occupied editors and a changed conversation before opening the command menu", async () => {
+  const c = Object.create(CodexDesktopController.prototype);
+  c.ensureReady = async () => {};
+  c.openSlashCommand = async () => assert.fail("must not touch an occupied composer");
+  const state = { current_thread_id: "target", goal: { available: true, status: "none" },
+    composer_available: true, composer_text: "", composer_has_attachments: false };
+  for (const change of [{ composer_text: "user draft" }, { composer_has_attachments: true },
+    { current_thread_id: "other" }, { running: true }, { waiting_approval: true }]) {
+    c.currentThreadRuntimeState = async () => ({ ...state, ...change });
+    await assert.rejects(c.setGoal("Keep the draft", "target"), /desktop_draft|control_target_stale/);
+  }
 });

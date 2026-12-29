@@ -30,7 +30,8 @@ Current behavior:
 - controls Codex Desktop through a plugin-local Codex controller built on the SDK generic CDP runtime
 - selects an existing thread by exact native identity, using the visible sidebar when available and the desktop route fallback with selection verification
 - creates a new Codex thread from the actual desktop sidebar / project row instead of deep-linking a thread route
-- sends text through the real Composer editable surface and its uniquely owned native submit action
+- sends text, files and images through the native Composer, verifying one attachment card per file before submission
+- keeps attachment-only messages and original filenames in history while omitting local paths and file contents
 - switches model / reasoning / permission from the actual desktop menus through CDP
 - reads and controls Codex goal state (set, pause, resume, clear) from the actual desktop goal card through CDP; remote editing is explicitly unsupported
 - reads and toggles plan mode from the actual desktop composer and `/` command panel through CDP

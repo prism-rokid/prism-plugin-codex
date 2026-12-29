@@ -109,3 +109,11 @@ test("Dot window lease requires a local DevTools origin and target identity", (t
   fs.writeFileSync(file, JSON.stringify({ ...lease, cdp_origin: "http://192.0.2.1:9222" }));
   assert.equal(readWindowLease(file), null);
 });
+
+test("historical attachment pills do not block Codex or Dot navigation", () => {
+  const history = { ".composer-attachment-surface": {
+    closest: selector => selector.includes("[data-history-message-id]") ? {} : null,
+  } };
+  assert.deepEqual(runSharedWindowSwitch("codex", history), { result: "codex-thread", clicked: ["codex"] });
+  assert.deepEqual(runSharedWindowSwitch("dot", history), { result: "dot_entry_clicked", clicked: ["dot"] });
+});

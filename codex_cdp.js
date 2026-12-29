@@ -196,6 +196,7 @@ function managedNavigation(threadID, from = "") {
 // are deliberately preferred over localized labels so a Chinese/English UI
 // switch cannot turn a remote command into a different native action.
 const GOAL_ICON_PREFIX = "M9.96861 1.91681";
+const GOAL_ICON_PREFIXES = [GOAL_ICON_PREFIX, "M8 0.8125", "M10 1c0.35938"];
 const PLAN_ICON_PREFIX = "M8 3.52051C9.07134";
 const GOAL_EDIT_ICON_PREFIX = "M4.33496 11";
 const GOAL_PAUSE_ICON_PREFIX = "M10.625 7.91667";
@@ -310,11 +311,32 @@ function goalPlanDOMHelpersSource() {
       return Boolean(rect && rect.width > 0 && rect.height > 0);
     };
     const prismFirstPath = (element) => String(element?.querySelector('svg path')?.getAttribute('d') || '');
-    const prismHasIcon = (element, prefix) => prismFirstPath(element).startsWith(prefix);
+    const prismGoalIcon = (value) => ${JSON.stringify(GOAL_ICON_PREFIXES)}.some((prefix) => String(value || '').startsWith(prefix));
+    const prismHasIcon = (element, prefix) => prefix === ${JSON.stringify(GOAL_ICON_PREFIX)}
+      ? prismGoalIcon(prismFirstPath(element)) : prismFirstPath(element).startsWith(prefix);
+    // Goal's own rendered component receives the durable native goal object.
+    // Read only explicit data properties on its owner chain; never invoke
+    // getters, traverse a global store, or inspect another conversation tree.
+    const prismNativeGoal = (element) => {
+      const candidates = new Set();
+      const starts = [element, ...[...(element?.querySelectorAll('button') || [])].filter(prismVisible)];
+      const own = (object, key) => object && typeof object === 'object'
+        ? Object.getOwnPropertyDescriptor(object, key)?.value : undefined;
+      for (const start of starts) {
+        const key = Object.keys(start || {}).find((name) => name.startsWith('__reactFiber$'));
+        for (let fiber = key ? start[key] : null, depth = 0; fiber && depth < 16; fiber = fiber.return, depth += 1) {
+          const goal = own(own(fiber, 'memoizedProps'), 'goal');
+          const status = own(goal, 'status');
+          const objective = own(goal, 'objective');
+          if (typeof objective === 'string' && ['active', 'paused', 'blocked', 'usageLimited', 'budgetLimited', 'complete'].includes(status)) candidates.add(goal);
+        }
+      }
+      return candidates.size === 1 ? [...candidates][0] : null;
+    };
     const prismGoalCard = () => {
       const goalIcons = [...document.querySelectorAll('svg')]
         .filter(prismVisible)
-        .filter((svg) => String(svg.querySelector('path')?.getAttribute('d') || '').startsWith(${JSON.stringify(GOAL_ICON_PREFIX)}));
+        .filter((svg) => prismGoalIcon(svg.querySelector('path')?.getAttribute('d')));
       const cards = [];
       for (const icon of goalIcons) {
         for (let node = icon.parentElement, depth = 0; node && depth < 7; node = node.parentElement, depth += 1) {
@@ -326,7 +348,7 @@ function goalPlanDOMHelpersSource() {
           // The compact Goal card omits Edit until its expanded view is open.
           // Clear plus any lifecycle control remains a unique durable Goal
           // signature, while slash-command rows contain none of these controls.
-          if (hasClear && (hasEdit || hasPause || hasResume)) {
+          if (hasClear && (hasEdit || hasPause || hasResume || prismNativeGoal(node))) {
             cards.push(node);
             break;
           }
@@ -354,7 +376,14 @@ function goalPlanDOMHelpersSource() {
       const card = prismGoalCard();
       const composerRoot = ${visibleDesktopElementExpression('[data-codex-composer-root]')};
       if (!card) return { status: 'none', objective: '', available: Boolean(prismVisible(composerRoot)) };
-      const paused = Boolean(prismGoalControl('resume'));
+      const nativeGoal = prismNativeGoal(card);
+      const nativeStatus = nativeGoal ? Object.getOwnPropertyDescriptor(nativeGoal, 'status')?.value : '';
+      const hasPause = Boolean(prismGoalControl('pause'));
+      const hasResume = Boolean(prismGoalControl('resume'));
+      // The remote contract has only none/running/paused. Retain an existing
+      // inactive or completed goal as paused, with only its actual actions.
+      const status = nativeStatus ? (nativeStatus === 'active' ? 'running' : 'paused')
+        : hasPause && !hasResume ? 'running' : 'paused';
       // Newer Goal cards wrap status/objective/timer in a div next to the
       // icon; older cards put those three spans directly inside the button.
       const summaryGroups = [...card.querySelectorAll('button')].filter(prismVisible).map((button) => {
@@ -381,7 +410,8 @@ function goalPlanDOMHelpersSource() {
         : '';
       const objective = directObjective || String(objectiveSpan?.innerText || objectiveSpan?.textContent || '').trim();
       return {
-        status: paused ? 'paused' : 'running',
+        status,
+        ...(nativeStatus ? { native_status: nativeStatus } : {}),
         objective,
         available: true,
         actions: {
@@ -408,64 +438,43 @@ function goalPlanDOMHelpersSource() {
   `;
 }
 
-function goalComposerSubmitElementExpression() {
-  return `(() => {
-    const visible = (element) => {
-      const rect = element && element.getBoundingClientRect();
-      return Boolean(rect && rect.width > 0 && rect.height > 0);
-    };
-    const enabled = (element) => Boolean(
-      element
-      && !element.disabled
-      && element.getAttribute('aria-disabled') !== 'true',
-    );
-    const fiberFor = (element) => {
-      const key = element && Object.keys(element).find((name) => name.startsWith('__reactFiber$'));
-      return key ? element[key] : null;
-    };
-    const isNativeSubmit = (element) => {
-      let hasPrimaryContract = false;
-      let legacyOwnerCount = 0;
-      let modernOwnerCount = 0;
-      for (let current = fiberFor(element), depth = 0; current && depth < 64; current = current.return, depth += 1) {
-        const props = current.memoizedProps;
-        if (!props || typeof props !== 'object') continue;
-        if (
-          typeof props.isLoading === 'boolean'
-          && typeof props.disabled === 'boolean'
-          && typeof props.ariaLabel === 'string'
-          && props.Icon
-          && typeof props.onClick === 'function'
-        ) hasPrimaryContract = true;
-        if (
-          typeof props.submitButtonMode === 'string'
-          && typeof props.isResponseInProgress === 'boolean'
-          && typeof props.isQueueingEnabled === 'boolean'
-          && typeof props.submitDisabled === 'boolean'
-        ) legacyOwnerCount += 1;
-        const turn = props.turn;
-        if (
-          turn && typeof turn === 'object'
-          && typeof turn.serverInProgress === 'boolean'
-          && typeof turn.hasMessageContent === 'boolean'
-          && typeof turn.transitionBlocksSubmit === 'boolean'
-          && typeof props.submitDisabled === 'boolean'
-        ) modernOwnerCount += 1;
+// A voice button and the Goal submit button can share the same Component.
+// Resolve the current editor's native Goal mode separately, then require the
+// same live send action used for messages. Never infer mode from button text.
+function goalEditorSource() {
+  return `
+    const prismGoalEditor = () => {
+      const editor = ${composerEditableElementExpression()};
+      if (!editor) return null;
+      ${committedFiberSource()}
+      let controller, mode, clear;
+      for (let el = editor; el && !controller; el = el.parentElement) {
+        for (let f = committedFiber(el), depth = 0; f && depth < 64; f = currentFiber(f.return), depth++) {
+          const props = f.memoizedProps;
+          if (!props) continue;
+          if (props.composerController?.view?.dom === editor) controller = props.composerController;
+          if (typeof props.isGoalMode === 'boolean') mode ??= props.isGoalMode;
+          if (props.hasGoal === true && typeof props.onClearGoal === 'function') clear ??= props.onClearGoal;
+        }
       }
-      return hasPrimaryContract && (legacyOwnerCount === 1 || modernOwnerCount === 1);
+      if (!controller || controller.view.isDestroyed || typeof controller.getText !== 'function') return null;
+      const draft = controller.getText();
+      if (typeof draft !== 'string') return null;
+      return { editor, controller, draft, active: mode === true, clear };
     };
-    const root = ${visibleDesktopElementExpression('[data-codex-composer-root]')};
-    if (!visible(root)) return null;
-    // The Goal command replaces the regular footer navigation with its own
-    // editor. Its confirmation is still the normal uniquely-owned Composer
-    // primary button, not the Goal mode-toggle that opened the editor.
-    const candidates = [...root.querySelectorAll('button, [role="button"]')]
-      .filter(visible)
-      .filter(enabled)
-      .filter((button) => !button.closest('[data-list-navigation-item="true"], [role="menu"], [role="listbox"]'))
-      .filter((button) => button.getAttribute('aria-haspopup') !== 'menu')
-      .filter(isNativeSubmit);
-    return candidates.length === 1 ? candidates[0] : null;
+  `;
+}
+
+function goalComposerSubmitElementExpression(objective, plainKey = "") {
+  return `(() => {
+    ${goalEditorSource()}
+    const goal = prismGoalEditor();
+    if (!goal?.active || goal.draft.trim() !== ${JSON.stringify(objective)}) return null;
+    ${plainKey ? `if (!window[${JSON.stringify(plainKey)}]?.matches(goal.editor, ${JSON.stringify(objective)})) return null;` : ""}
+    ${composerPrimaryActionFactsSource()}
+    const facts = prismComposerPrimaryActionFacts();
+    if (facts.response_in_progress || (${composerSubmissionKind.toString()})(facts) !== 'send') return null;
+    return facts.element;
   })()`;
 }
 
@@ -694,49 +703,49 @@ function composerPrimaryActionElementExpression(expectedSubmissionKind) {
 // only inside the composer surface, never in the transcript or sidebar.
 function composerAttachmentStateSource() {
   return `
-    const prismComposerAttachmentState = (expectedName = '') => {
-      const visible = (element) => {
-        const rect = element && element.getBoundingClientRect();
-        return Boolean(rect && rect.width > 0 && rect.height > 0);
-      };
-      const normalized = (value) => String(value || '').replace(/\\s+/g, ' ').trim();
+    const prismComposerAttachmentState = (expected = []) => {
       const composer = ${composerContainerElementExpression()};
-      if (!composer) return { present: false, matched: false, reason: 'composer_unavailable', candidates: [] };
-      // Codex renders the attachment tray as a sibling of the Composer footer
-      // in current Desktop builds. It is therefore intentionally queried from
-      // the document, while each card has a stable structural class.
-      const cards = [...document.querySelectorAll('.composer-attachment-surface')].filter(visible);
-      const candidates = [];
-      const seen = new Set();
-      const addCandidate = (value) => {
-        const name = normalized(value);
-        if (!name || seen.has(name)) return;
-        seen.add(name);
-        candidates.push(name.slice(0, 512));
+      if (!composer) return { present: false, matched: false, count: 0 };
+      const visible = el => {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0 && !el.closest?.('[hidden],[inert],[aria-hidden="true"]');
       };
-      const elements = [
-        ...cards.flatMap((card) => [card, ...card.querySelectorAll('*')]),
-      ];
-      for (const element of elements) {
-        if (!visible(element)) continue;
-        addCandidate(element.getAttribute('data-attachment-name'));
-        addCandidate(element.getAttribute('data-file-name'));
-        addCandidate(element.getAttribute('aria-label'));
-        addCandidate(element.getAttribute('title'));
-        // Cards in some Codex releases expose the filename only as nested
-        // text, so read it only within a native attachment surface.
-        if (element.classList && element.classList.contains('composer-attachment-surface')) {
-          addCandidate(element.innerText || element.textContent);
+      // Queued image previews share the surface class. Count each top-level
+      // card once, including cards with a nested hover overlay.
+      const area = composer.closest?.('[data-thread-scroll-footer="true"]') || document;
+      const cards = [...area.querySelectorAll('.composer-attachment-surface')].filter(el =>
+        visible(el) && !el.closest?.('[data-history-message-id],[data-turn-transcript]')
+          && !el.parentElement?.closest?.('.composer-attachment-surface')
+          && (!el.matches?.('img') || el.closest('[data-composer-attachments-row]')));
+      const result = { present: cards.length > 0, count: cards.length, matched: false };
+      if (!expected.length || cards.length !== expected.length) return result;
+      const normalize = value => String(value || '').normalize('NFC').replace(/\\s+/g, ' ').trim();
+      const names = cards.map(card => {
+        const fields = new Set();
+        const labels = [];
+        for (const el of [card, ...card.querySelectorAll('*')]) {
+          const fileName = el.getAttribute('data-attachment-name') || el.getAttribute('data-file-name');
+          if (fileName) return { fields: new Set([normalize(fileName)]), labels: [] };
+          for (const key of ['aria-label','title','alt']) {
+            fields.add(normalize(el.getAttribute(key)));
+          }
+          if (el !== card && el.matches?.('button')) labels.push(normalize(el.getAttribute('aria-label')));
+          if (!el.childElementCount) fields.add(normalize(el.textContent));
         }
-      }
-      const expected = normalized(expectedName);
-      const matched = Boolean(expected) && candidates.some((candidate) => candidate === expected || candidate.includes(expected));
-      return {
-        present: cards.length > 0,
-        matched,
-        has_attachment_surface: cards.length > 0,
-        candidates: candidates.slice(0, 16),
-      };
+        for (const line of (card.innerText || '').split('\\n')) fields.add(normalize(line));
+        return { fields, labels };
+      });
+      // Native remove buttons sometimes contain a localized verb and a name.
+      // Consume one card per file, so an existing card cannot satisfy a retry.
+      result.matched = expected.every(file => {
+        const candidates = file.map(normalize).filter(Boolean);
+        const i = names.findIndex(({ fields, labels }) => candidates.some(name =>
+          fields.has(name) || labels.some(label => label.endsWith(' ' + name))));
+        if (i < 0) return false;
+        names.splice(i, 1);
+        return true;
+      });
+      return result;
     };
   `;
 }
@@ -898,7 +907,7 @@ function composerPrimaryActionFactsSource() {
             && typeof props.isQueueingEnabled === 'boolean'
             && typeof props.submitDisabled === 'boolean') legacyOwners.push(props);
         }
-        if (!button) return null;
+        if (!button || Object.hasOwn(button, 'voiceStart')) return null;
         if (view) {
           if (owner) return modernAction(button, view, owner, element);
           // 部分桌面 Composer 直接渲染 key=send、type=submit 的原生主按钮，
@@ -3265,6 +3274,7 @@ class CodexDesktopController extends CdpPageClient {
       // remove affordance across the current Codex attachment card variants.
       const buttons = [...document.querySelectorAll('.composer-attachment-surface')]
         .filter(visible)
+        .filter(card => !card.closest('[data-history-message-id],[data-turn-transcript]'))
         .map((card) => [...card.querySelectorAll(':scope > button')].at(-1))
         .filter(Boolean);
       for (const button of buttons) {
@@ -3307,7 +3317,7 @@ class CodexDesktopController extends CdpPageClient {
     throw new Error(`queue_unavailable: native composer did not become submit-ready: ${JSON.stringify(diagnostic)}`);
   }
 
-  async clickComposerPrimaryButton(expectedSubmissionKind = "", threadID = "", plainKey = "", draftFingerprint = "") {
+  async clickComposerPrimaryButton(expectedSubmissionKind = "", threadID = "", plainKey = "", draftFingerprint = "", attached = []) {
     const facts = await this.evaluate(composerPrimaryActionRuntimeExpression());
     if (!facts || facts.usable !== true || facts.enabled !== true || facts.submit_disabled === true) {
       throw new Error("control_target_stale");
@@ -3319,7 +3329,13 @@ class CodexDesktopController extends CdpPageClient {
     if (expectedSubmissionKind && expectedSubmissionKind !== submissionKind) {
       throw new Error("control_target_stale");
     }
-    const button = composerPrimaryActionElementExpression(submissionKind);
+    let button = composerPrimaryActionElementExpression(submissionKind);
+    if (attached.length) {
+      button = `(() => {
+        ${composerAttachmentStateSource()}
+        return prismComposerAttachmentState(${JSON.stringify(attached)}).matched ? ${button} : null;
+      })()`;
+    }
     const guarded = plainKey ? `(window[${JSON.stringify(plainKey)}]?.ready() ? ${button} : null)` : button;
     const action = foregroundScopedExpression(guarded, threadID);
     const available = await this.evaluate(`Boolean(${action})`);
@@ -3364,15 +3380,8 @@ class CodexDesktopController extends CdpPageClient {
     let sawEmptyComposer = false;
     while (Date.now() < deadline) {
       const state = await this.evaluate(`(() => {
-        const textOf = (el) => (el ? (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim() : '');
-        const composer = ${composerContainerElementExpression()};
-        const composerText = textOf(composer);
-        const attachmentRow = ${visibleDesktopElementExpression('[data-composer-attachments-row="true"]')};
-        const attachments = attachmentRow ? attachmentRow.querySelectorAll('[role="button"][aria-label]').length : 0;
-        return {
-          composerText,
-          attachments,
-        };
+        ${composerDraftContentStateSource()}
+        return prismComposerDraftContentState();
       })()`);
       // Some native actions keep the draft intact and open a confirmation
       // dialog. That is an accepted pending confirmation, not a timeout.
@@ -3380,18 +3389,20 @@ class CodexDesktopController extends CdpPageClient {
       if (surface) {
         return { outcome: "interactive_surface_opened", surface };
       }
-      if (state && !state.composerText && !state.attachments) {
+      if (state?.composer_available && !state.composer_text.trim() && !state.composer_has_attachments) {
         if (sawEmptyComposer) {
           return { outcome: "message_visible" };
         }
         sawEmptyComposer = true;
+      } else {
+        sawEmptyComposer = false;
       }
       await sleep(150);
     }
     throw new Error("Codex message submission did not complete in time.");
   }
 
-  async attachLocalFile(localPath, fileName = "", mimeType = "", threadID = "") {
+  async attachLocalFile(localPath, fileName = "", mimeType = "", threadID = "", previous = [], draftFingerprint = "") {
     const resolvedPath = path.resolve(String(localPath || ""));
     if (!resolvedPath || !fs.existsSync(resolvedPath)) {
       throw new Error("Codex CDP 本地附件不存在。");
@@ -3400,7 +3411,7 @@ class CodexDesktopController extends CdpPageClient {
       name: firstNonEmpty(fileName, path.basename(resolvedPath)),
       mimeType: firstNonEmpty(mimeType, "application/octet-stream"),
     };
-    await this.focusComposer(threadID);
+    const expected = [...previous, [attachment.name, path.basename(resolvedPath)]];
     // Browser-created Files lose Electron's native filesystem backing. Even
     // adding File.path does not help getPathForFile(), so image handlers fall
     // back to data URIs which local Codex turns cannot open as image paths.
@@ -3423,15 +3434,17 @@ class CodexDesktopController extends CdpPageClient {
       const inject = `(async () => {
       const composer = ${composerContainerElementExpression()};
       if (!composer) return { ok: false, reason: 'composer_missing' };
-      const fiberFor = (element) => {
-        const key = element && Object.getOwnPropertyNames(element).find((name) => name.startsWith('__reactFiber$'));
-        return key ? element[key] : null;
-      };
+      ${draftFingerprint ? `
+        const currentThreadId = ${foregroundThreadIdExpression()};
+        ${anonymousDraftFingerprintSource()}
+        if (anonymousDraftFingerprint() !== ${JSON.stringify(draftFingerprint)}) return { ok: false, reason: 'draft_stale' };
+      ` : ""}
+      ${committedFiberSource()}
       let composerController = null;
-      for (let element = composer.parentElement; element && !composerController; element = element.parentElement) {
-        for (let fiber = fiberFor(element), depth = 0; fiber && depth < 24; fiber = fiber.return, depth += 1) {
-          const candidate = fiber.memoizedProps && fiber.memoizedProps.composerController;
-          if (candidate && typeof candidate === 'object') {
+      for (let el = composer; el && !composerController; el = el.parentElement) {
+        for (let fiber = committedFiber(el), depth = 0; fiber && depth < 96; fiber = currentFiber(fiber.return), depth++) {
+          const candidate = fiber.memoizedProps?.composerController;
+          if (candidate && (!candidate.view || candidate.view.dom === composer || composer.contains?.(candidate.view.dom))) {
             composerController = candidate;
             break;
           }
@@ -3448,16 +3461,31 @@ class CodexDesktopController extends CdpPageClient {
         Object.defineProperty(file, 'type', { value: requestedMIME, configurable: true });
       }
       Object.defineProperty(file, 'path', { value: ${JSON.stringify(resolvedPath)}, configurable: true });
+      const files = [file];
+      const dataTransfer = new DataTransfer();
+      dataTransfer.items.add(file);
+      // Current Desktop registers both listeners on its emitter. Follow the
+      // native paste split and never replay an emit through a legacy handler.
+      const emitter = composerController.eventEmitter;
+      if (typeof emitter?.emit === 'function') {
+        ${composerAttachmentStateSource()}
+        const prior = prismComposerAttachmentState(${JSON.stringify(previous)});
+        if (prior.count !== ${previous.length} || (prior.count && !prior.matched)) {
+          return { ok: false, reason: 'draft_stale' };
+        }
+        try {
+          if (file.type.startsWith('image/')) await emitter.emit('pasted-images', files);
+          else await emitter.emit('pasted-files', files, dataTransfer);
+          return { ok: true };
+        } catch {
+          return { ok: false, reason: 'native_attachment_handler_failed' };
+        }
+      }
       const handlers = composerController.pastedFilesHandlers;
       if (!(handlers instanceof Map) || handlers.size === 0) {
         return { ok: false, reason: 'native_attachment_handler_unavailable' };
       }
-      // Legacy handlers accept File[]; current registered wrappers destructure
-      // { files, dataTransfer }. Supply both contracts in one invocation rather
-      // than retrying a handler and potentially inserting the same file twice.
-      const files = [file];
-      const dataTransfer = new DataTransfer();
-      dataTransfer.items.add(file);
+      // Older wrappers accept either File[] or {files, dataTransfer}.
       Object.defineProperties(files, {
         files: { value: files },
         dataTransfer: { value: dataTransfer },
@@ -3485,15 +3513,14 @@ class CodexDesktopController extends CdpPageClient {
     }
     const attachmentStateExpression = `(() => {
       ${composerAttachmentStateSource()}
-      return prismComposerAttachmentState(${JSON.stringify(attachment.name)});
+      return prismComposerAttachmentState(${JSON.stringify(expected)}).matched;
     })()`;
     try {
-      await this.waitFor(`(${attachmentStateExpression}).matched === true`, this.options.actionTimeoutMs || DEFAULT_ACTION_TIMEOUT_MS, 100);
+      await this.waitFor(foregroundScopedExpression(attachmentStateExpression, threadID), this.options.actionTimeoutMs || DEFAULT_ACTION_TIMEOUT_MS, 100);
     } catch {
-      const state = await this.evaluate(attachmentStateExpression).catch(() => null);
-      const diagnostic = state && typeof state === 'object' ? JSON.stringify(state) : 'unavailable';
-      throw new Error(`Codex CDP native Composer did not accept attachment name=${attachment.name} mime_type=${attachment.mimeType} state=${diagnostic}.`);
+      throw new Error('Codex CDP native Composer did not accept the expected attachments.');
     }
+    return expected;
   }
 
   async sendCurrentComposer(text) {
@@ -3535,13 +3562,14 @@ class CodexDesktopController extends CdpPageClient {
         const editor = ${composerEditableElementExpression()};
         if (!editor || ((editor.value ?? editor.innerText ?? editor.textContent ?? '').trim()
           && !${emptySuggestionExpression("editor")})) return false;
-        return ![...document.querySelectorAll('.composer-attachment-surface')].some(el =>
-          el.getClientRects().length && !el.closest('[inert],[hidden],[aria-hidden="true"]'));
+        ${composerAttachmentStateSource()}
+        return !prismComposerAttachmentState().present;
       })()`, threadID));
       if (empty === null) throw new Error("control_target_stale");
       if (empty !== true) throw managed.failure("desktop_draft");
     }
-    const textDraft = anonymous && text && !attachments.length ? payload.draftFingerprint : "";
+    const textDraft = anonymous ? payload.draftFingerprint : "";
+    let attached = [];
     if (host) await this.focusComposer(threadID, textDraft);
     else await this.resetComposer(threadID);
     for (const [index, attachment] of attachments.entries()) {
@@ -3552,13 +3580,13 @@ class CodexDesktopController extends CdpPageClient {
         throw new Error("Codex CDP 缺少 Hub materialize 的本地附件路径。");
       }
       await checkTarget(index > 0);
-      await this.attachLocalFile(localPath, name, mimeType, threadID);
+      attached = await this.attachLocalFile(localPath, name, mimeType, threadID, attached, textDraft);
       await sleep(80);
     }
     let plainKey = "";
     if (text) {
       await checkTarget(attachments.length > 0);
-      if (!attachments.length && /[\\.*_~\x60\[\]{}()#+!<>|:=-]/.test(text)) {
+      if (/[\\.*_~\x60\[\]{}()#+!<>|:=-]/.test(text)) {
         const key = "prism-plain-" + crypto.randomUUID();
         const begin = `(${beginPlainSubmission})(${composerEditableElementExpression()}, ${JSON.stringify(key)})`;
         const result = await this.evaluate(foregroundScopedExpression(begin, threadID));
@@ -3583,7 +3611,7 @@ class CodexDesktopController extends CdpPageClient {
       const attempt = { dispatched: false };
       if (host) host.submission = attempt;
       try {
-        const submission = await this.clickComposerPrimaryButton(ready.submission_kind, threadID, plainKey, textDraft);
+        const submission = await this.clickComposerPrimaryButton(ready.submission_kind, threadID, plainKey, textDraft, attached);
         attempt.dispatched = true;
         const outcome = submission.submission_kind === "queue"
           ? await this.waitForQueuedMessageSubmission(previousQueueItemIDs, 900, threadID, text)
@@ -3724,11 +3752,25 @@ class CodexDesktopController extends CdpPageClient {
     })()`);
   }
 
-  async openSlashCommand(iconPrefix) {
+  async openSlashCommand(iconPrefix, threadID = "", onInserted) {
     const prefix = String(iconPrefix || "").trim();
     if (!prefix) throw new Error("control_target_stale: slash command icon is required");
-    await this.setComposerText("/");
-    const expression = `(() => {
+    if (threadID) {
+      // The caller verified a clean, pinned Goal editor. Never select-all or
+      // restore a suggested follow-up as the user's draft.
+      await this.focusComposer(threadID);
+      const ready = await this.evaluate(foregroundScopedExpression(`(() => {
+        ${goalEditorSource()}
+        const state = prismGoalEditor();
+        return state && !state.active && !state.draft && document.activeElement === state.editor;
+      })()`, threadID));
+      if (ready !== true) throw managed.failure("desktop_draft");
+      await this.insertText("/");
+      onInserted?.();
+    } else {
+      await this.setComposerText("/");
+    }
+    const rowExpression = `(() => {
       const visible = (element) => { const rect = element && element.getBoundingClientRect(); return Boolean(rect && rect.width > 0 && rect.height > 0); };
       const rows = [...document.querySelectorAll('button[data-list-navigation-item=true]')]
         .filter(visible)
@@ -3742,6 +3784,7 @@ class CodexDesktopController extends CdpPageClient {
         });
       return rows.length === 1 ? rows[0] : null;
     })()`;
+    const expression = foregroundScopedExpression(rowExpression, threadID);
     await this.waitForControl(`Boolean(${expression})`, "slash command row");
     await this.dispatchDomPointerClick(expression);
   }
@@ -3795,29 +3838,76 @@ class CodexDesktopController extends CdpPageClient {
     return after.plan_mode;
   }
 
-  async setGoal(objective) {
+  async setGoal(objective, threadID) {
     await this.ensureReady();
-    const value = String(objective || "").trim();
-    if (!value) throw new Error("control_target_stale: goal objective is required");
-    const before = await this.goalPlanState();
-    if (!before || !before.goal || before.goal.available !== true || before.goal.status !== "none") {
+    const value = String(objective || "").replace(/\r\n/g, "\n").trim();
+    if (!value || !threadID) throw new Error("control_target_stale: goal objective and thread are required");
+    const scoped = expression => foregroundScopedExpression(expression, threadID);
+    const before = await this.currentThreadRuntimeState({ alreadyAttached: true });
+    if (before?.current_thread_id !== threadID || before.running || before.waiting_approval ||
+        !before.goal?.available || before.goal.status !== "none") {
       throw new Error("control_target_stale: a current goal already exists or goal mode is unavailable");
     }
-    const draft = String(await this.evaluate(`(() => {
-      const composer = ${composerContainerElementExpression()};
-      return composer ? (composer.innerText || composer.textContent || '') : '';
-    })()`) || "");
+    if (!before.composer_available || before.composer_text.trim() || before.composer_has_attachments) {
+      throw managed.failure("desktop_draft");
+    }
+    let insertedSlash = false;
+    let opened = false;
+    let plainKey = "";
     try {
-      await this.openSlashCommand(GOAL_ICON_PREFIX);
-      await this.setComposerText(value);
-      const submit = goalComposerSubmitElementExpression();
+      await this.openSlashCommand(GOAL_ICON_PREFIX, threadID, () => { insertedSlash = true; });
+      opened = true;
+      await this.waitForControl(scoped(`(() => {
+        ${goalEditorSource()}
+        const state = prismGoalEditor();
+        return state?.active && !state.draft;
+      })()`), "goal.editor");
+      await this.focusComposer(threadID);
+      const key = "prism-goal-" + crypto.randomUUID();
+      const result = await this.evaluate(scoped(`(() => {
+        ${goalEditorSource()}
+        const state = prismGoalEditor();
+        if (!state?.active || state.draft || document.activeElement !== state.editor) return 'draft_stale';
+        return (${beginPlainSubmission})(state.editor, ${JSON.stringify(key)});
+      })()`));
+      if (result !== true && result !== false) throw managed.failure("draft_stale");
+      if (result) plainKey = key;
+      await this.insertText(value);
+      const submit = scoped(goalComposerSubmitElementExpression(value, plainKey));
       await this.waitForControl(`Boolean(${submit})`, "goal.submit ready");
       await this.dispatchDomPointerClick(submit);
-      await this.waitForControl(`(() => { ${goalPlanDOMHelpersSource()} const goal = prismGoalState(); return goal.status !== 'none' && goal.objective === ${JSON.stringify(value)}; })()`, "goal.set postcondition");
+      const confirmed = scoped(`(() => {
+        ${goalPlanDOMHelpersSource()}
+        const goal = prismGoalState();
+        return goal.status !== 'none' && goal.objective === ${JSON.stringify(value)} ? goal : null;
+      })()`);
+      // Reuse the matching snapshot: a short goal can finish and unmount
+      // before a second read. Never retry the mutating click.
+      const deadline = Date.now() + (this.options.actionTimeoutMs || DEFAULT_ACTION_TIMEOUT_MS);
+      do {
+        const goal = await this.evaluate(confirmed);
+        if (goal) return goal;
+        await sleep(80);
+      } while (Date.now() < deadline);
+      throw new Error("control_target_stale: goal.set postcondition did not settle");
+    } catch (error) {
+      // Only unwind our own unsubmitted slash/goal. Leave changed drafts,
+      // switched conversations and already-running goals entirely alone.
+      if (insertedSlash) await this.evaluate(scoped(`(() => {
+        ${goalEditorSource()}
+        ${goalPlanDOMHelpersSource()}
+        ${composerAttachmentStateSource()}
+        const state = prismGoalEditor();
+        if (!state || prismGoalState().status !== 'none' || prismComposerAttachmentState().present) return;
+        if (state.active && ${opened} && (!state.draft || state.draft === ${JSON.stringify(value)})) {
+          if (state.draft) state.controller.setText('');
+          state.clear?.();
+        } else if (!state.active && !${opened} && state.draft === '/') state.controller.setText('');
+      })()`)).catch(() => {});
+      throw error;
     } finally {
-      await this.setComposerText(draft).catch(() => {});
+      if (plainKey) await this.evaluate(`window[${JSON.stringify(plainKey)}]?.restore()`).catch(() => {});
     }
-    return (await this.goalPlanState()).goal;
   }
 
   async updateGoal(objective) {
@@ -3830,7 +3920,7 @@ class CodexDesktopController extends CdpPageClient {
     throw new Error("control_unsupported: Codex goal editing is not safely available remotely");
   }
 
-  async controlGoal(action) {
+  async controlGoal(action, threadID = "") {
     await this.ensureReady();
     const normalized = String(action || "").trim().toLowerCase();
     const kind = ({ "goal.pause": "pause", "goal.resume": "resume", "goal.clear": "clear" })[normalized];
@@ -3840,13 +3930,19 @@ class CodexDesktopController extends CdpPageClient {
     if (!before || !before.goal || before.goal.status === "none" || (expected && before.goal.status !== expected)) {
       throw new Error("control_target_stale: goal action is no longer available");
     }
-    await this.dispatchDomPointerClick(`(() => { ${goalPlanDOMHelpersSource()} return prismGoalControl(${JSON.stringify(kind)}); })()`);
+    await this.dispatchDomPointerClick(foregroundScopedExpression(`(() => {
+      ${goalPlanDOMHelpersSource()}
+      const goal = prismGoalState();
+      if (goal.status !== ${JSON.stringify(before.goal.status)} || goal.objective !== ${JSON.stringify(before.goal.objective)}) return null;
+      return prismGoalControl(${JSON.stringify(kind)});
+    })()`, threadID));
     const desired = kind === "pause" ? "paused" : kind === "resume" ? "running" : "none";
     // Goal transitions briefly unmount the card and its lifecycle controls.
     // Return the confirmed snapshot itself, not a second read during animation.
     const deadline = Date.now() + (this.options.actionTimeoutMs || DEFAULT_ACTION_TIMEOUT_MS);
     let confirmed = 0;
     do {
+      if (threadID) await this.assertForegroundThread(threadID);
       const goal = (await this.goalPlanState()).goal;
       const settled = goal && goal.status === desired && (
         desired === 'none' || (goal.actions && goal.actions[desired === 'paused' ? 'resume' : 'pause'] === true)
@@ -5497,6 +5593,7 @@ module.exports = {
     hiddenRootMenuClickExpression: hiddenComposerClickExpression,
     goalPlanDOMHelpersSource,
     goalComposerSubmitElementExpression,
+    goalEditorSource,
     conversationHeaderEntryOptionID,
     sameConversationHeaderMenuRows,
     conversationHeaderMenuRowsExpression,
