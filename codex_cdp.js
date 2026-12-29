@@ -96,6 +96,8 @@ function verifyProjectDraftSource(fingerprint) {
   `;
 }
 
+const CLIENT_DRAFT_ID = /^client-new-thread:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
 // Desktop 26.1218 keeps a local client alias on the row after submission.
 // Only an explicit selection between two verified local Codex conversations
 // may leave a running turn in the background. Keep all shared-host guards.
@@ -104,7 +106,7 @@ function localCodexSelection(threadID, from) {
   const draft = from?.draftFingerprint;
   const returning = from === "";
   if (process.platform !== "darwin" || !uuid.test(threadID) || from === threadID) return "null";
-  if (draft ? !/^client-new-thread:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(draft) : !returning && !uuid.test(from)) return "null";
+  if (draft ? !CLIENT_DRAFT_ID.test(draft) : !returning && !uuid.test(from)) return "null";
   // An empty foreground ID alone can also mean an unbound draft. Require
   // another active sidebar destination before returning from a shared agent.
   const verifySource = returning
@@ -118,16 +120,28 @@ function localCodexSelection(threadID, from) {
     const alias = el => el.getAttribute('data-app-action-sidebar-thread-id') || '';
     const native = el => el.getAttribute('data-sidebar-archive-thread-id');
     const local = el => el.getAttribute('data-app-action-sidebar-thread-host-id') === 'local'
-      && el.getAttribute('data-app-action-sidebar-thread-kind') === 'local'
-      && /^local:client-new-thread:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(alias(el));
-    const selected = rows.filter(el => visible(el) && el.getAttribute('data-app-action-sidebar-thread-selected') === 'true');
+      && el.getAttribute('data-app-action-sidebar-thread-kind') === 'local';
+    const clientRow = el => local(el) && /^local:client-new-thread:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(alias(el));
+    const nativeRow = el => local(el) && (alias(el) === native(el) || alias(el) === 'local:' + native(el));
+    const isSelected = el => el.getAttribute('data-app-action-sidebar-thread-selected') === 'true';
+    const selected = rows.filter(el => visible(el) && isSelected(el));
     ${draft ? verifyProjectDraftSource(draft) : returning ? "" :
-      `if (!selected.length || !selected.every(el => local(el) && native(el) === ${JSON.stringify(from)})) return null;`}
+      `if (!selected.length || !selected.every(el => native(el) === ${JSON.stringify(from)}
+        && (clientRow(el) || (!localizedStop && nativeRow(el))))) return null;`}
     const matches = rows.filter(el => native(el) === identity);
     if (!matches.length) return null;
     ${returning ? "if (matches.every(el => alias(el) === identity || alias(el) === 'local:' + identity)) return null;" : ""}
-    if (!matches.every(local) || new Set(matches.map(alias)).size !== 1
-      || rows.some(el => alias(el) === alias(matches[0]) && native(el) !== identity)) return 'codex_thread_ambiguous';
+    // Native UUID rows use the existing navigation path and its Stop guard.
+    if (matches.every(nativeRow)) return null;
+    if (!matches.every(clientRow) || new Set(matches.map(alias)).size !== 1) return 'codex_thread_ambiguous';
+    // Recent can bind before a hidden project copy. Never use an unbound row
+    // as a target or disregard conflicting IDs, even on hidden copies.
+    const others = rows.filter(el => alias(el) === alias(matches[0]) && native(el) !== identity);
+    if (others.length) {
+      if (${Boolean(draft || returning)} || others.some(el => native(el) || visible(el) || isSelected(el) || !clientRow(el)))
+        return 'codex_thread_ambiguous';
+      if (localizedStop) return 'desktop_busy';
+    }
     const visibleMatches = matches.filter(visible);
     if (!visibleMatches.length) return null;
     const target = visibleMatches.find(el => !el.disabled && el.getAttribute('aria-disabled') !== 'true');
@@ -139,7 +153,6 @@ function localCodexSelection(threadID, from) {
 
 // Run the draft check and the sidebar navigation in the same renderer turn.
 function managedNavigation(threadID, from = "") {
-  const select = `const selection = ${localCodexSelection(threadID, from)}; if (selection) return selection;`;
   const checkStopFirst = !from || Boolean(from.draftFingerprint);
   const macSafety = process.platform !== "darwin" ? "" : `
     // File inputs are intentionally hidden even in the current composer. The
@@ -167,12 +180,14 @@ function managedNavigation(threadID, from = "") {
     if ([...editors].some(el => visible(el) && (el.value ?? el.innerText ?? el.textContent ?? '').trim()
       && !${emptySuggestionExpression("el")})) return 'desktop_draft';
     ${macSafety}
-    ${checkStopFirst ? "" : select}
     // Some desktop versions expose only a localized Stop button.
     const buttons = document.querySelectorAll('[data-codex-composer-root] button, [data-thread-scroll-footer] button');
-    if ([...buttons].some(el => visible(el) && /^(stop( generating| response| streaming| running| codex)?|停止(生成|运行|响应|回复)?|中断)($|\\s|[（(])/i
-        .test((el.getAttribute('aria-label') || el.getAttribute('title') || '').trim()))) return 'desktop_busy';
-    ${checkStopFirst ? select : ""}
+    const localizedStop = [...buttons].some(el => visible(el) && /^(stop( generating| response| streaming| running| codex)?|停止(生成|运行|响应|回复)?|中断)($|\\s|[（(])/i
+        .test((el.getAttribute('aria-label') || el.getAttribute('title') || '').trim()));
+    if (${checkStopFirst} && localizedStop) return 'desktop_busy';
+    const selection = ${localCodexSelection(threadID, from)};
+    if (selection) return selection;
+    if (localizedStop) return 'desktop_busy';
     return ${codexNavigation(threadID)};
   })()`;
 }
@@ -476,11 +491,20 @@ function intelligenceTriggerElementExpression() {
   })()`;
 }
 
-// The hidden-window shortcut is restricted to the two verified menu roots.
-function hiddenRootMenuClickExpression(kind, key, validate = false) {
+// A new thread has no conversation marker yet. Recheck its native owner on
+// both snapshots, including when the target is the editor or submit button.
+function hiddenComposerClickExpression(kind, key, validate = false, draft = "", script = "") {
   const selector = kind === "permission"
     ? '[data-composer-navigation-target="permissions"]'
     : '[data-codex-intelligence-trigger="true"], [data-composer-navigation-target="reasoning"][data-selected-reasoning-effort]';
+  const targets = kind === "draft" ? `[(${script})]` : `[...document.querySelectorAll(${JSON.stringify(selector)})]`;
+  const owner = draft ? `
+    const currentThreadId = ${foregroundThreadIdExpression()};
+    const composer = ${composerContainerElementExpression()};
+    ${anonymousDraftFingerprintSource()}
+    if (threadID || currentThreadId || !composer || !root.contains(composer)
+      || anonymousDraftFingerprint() !== ${JSON.stringify(draft)}) return null;
+  ` : `if (!threadID) return previous ? null : { useOrdinaryClick: true };`;
   return `(() => {
     const key = ${JSON.stringify(key)};
     const previous = window[key];
@@ -492,7 +516,7 @@ function hiddenRootMenuClickExpression(kind, key, validate = false) {
     };
     if (document.hidden !== true || document.visibilityState !== 'hidden') return null;
     const roots = [...document.querySelectorAll('[data-codex-composer-root]')].filter(visible);
-    const targets = [...document.querySelectorAll(${JSON.stringify(selector)})].filter(visible);
+    const targets = ${targets}.filter(visible);
     if (roots.length !== 1 || targets.length !== 1) return null;
     const root = roots[0], target = targets[0];
     if (!root.contains(target) || !target.isConnected || target.disabled
@@ -504,13 +528,13 @@ function hiddenRootMenuClickExpression(kind, key, validate = false) {
     if (markers.length > 1) return null;
     const marker = markers[0] || null;
     const threadID = marker ? marker.getAttribute('data-above-composer-conversation-id') : '';
-    if (!threadID) return previous ? null : { useOrdinaryClick: true };
+    ${owner}
     const rect = target.getBoundingClientRect();
     const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
     if (![rect.left, rect.top, rect.width, rect.height, x, y].every(Number.isFinite)
       || x < 0 || y < 0 || x >= window.innerWidth || y >= window.innerHeight
       || !target.contains(document.elementFromPoint(x, y))) return null;
-    const state = { target, root, marker, threadID, href: location.href,
+    const state = { target, root, marker, threadID, ${draft ? "composer," : ""} href: location.href,
       left: rect.left, top: rect.top, width: rect.width, height: rect.height,
       viewportWidth: window.innerWidth, viewportHeight: window.innerHeight };
     if (${validate ? "true" : "false"}) {
@@ -3172,7 +3196,10 @@ class CodexDesktopController extends CdpPageClient {
 
   // Electron 在窗口隐藏时可能延迟 5 秒才确认鼠标移动。输入框和队列按钮无需悬停，
   // 一次校验会话、目标和遮挡后，直接发送原生按下与松开事件。
-  async clickComposerOrQueueElement(elementExpr, threadID) {
+  async clickComposerOrQueueElement(elementExpr, threadID, draftFingerprint = "") {
+    if (!threadID && draftFingerprint) {
+      return this.clickComposerTarget("draft", elementExpr, draftFingerprint);
+    }
     if (!threadID || await this.evaluate("document.hidden") !== true) {
       return this.clickElement(elementExpr);
     }
@@ -3190,9 +3217,9 @@ class CodexDesktopController extends CdpPageClient {
     }
   }
 
-  async focusComposer(threadID = "") {
+  async focusComposer(threadID = "", draftFingerprint = "") {
     const composer = foregroundScopedExpression(composerEditableElementExpression(), threadID);
-    await this.clickComposerOrQueueElement(composer, threadID);
+    await this.clickComposerOrQueueElement(composer, threadID, draftFingerprint);
     await this.evaluate(`(() => { const el = (${composer}); if (!el) return false; el.focus(); return true; })()`);
   }
 
@@ -3280,7 +3307,7 @@ class CodexDesktopController extends CdpPageClient {
     throw new Error(`queue_unavailable: native composer did not become submit-ready: ${JSON.stringify(diagnostic)}`);
   }
 
-  async clickComposerPrimaryButton(expectedSubmissionKind = "", threadID = "", plainKey = "") {
+  async clickComposerPrimaryButton(expectedSubmissionKind = "", threadID = "", plainKey = "", draftFingerprint = "") {
     const facts = await this.evaluate(composerPrimaryActionRuntimeExpression());
     if (!facts || facts.usable !== true || facts.enabled !== true || facts.submit_disabled === true) {
       throw new Error("control_target_stale");
@@ -3299,7 +3326,7 @@ class CodexDesktopController extends CdpPageClient {
     if (!available) {
       throw new Error("control_target_stale");
     }
-    await this.clickComposerOrQueueElement(action, threadID);
+    await this.clickComposerOrQueueElement(action, threadID, submissionKind === "send" ? draftFingerprint : "");
     return { submission_kind: submissionKind };
   }
 
@@ -3514,7 +3541,8 @@ class CodexDesktopController extends CdpPageClient {
       if (empty === null) throw new Error("control_target_stale");
       if (empty !== true) throw managed.failure("desktop_draft");
     }
-    if (host) await this.focusComposer(threadID);
+    const textDraft = anonymous && text && !attachments.length ? payload.draftFingerprint : "";
+    if (host) await this.focusComposer(threadID, textDraft);
     else await this.resetComposer(threadID);
     for (const [index, attachment] of attachments.entries()) {
       const localPath = firstNonEmpty(attachment && attachment.localPath, attachment && attachment.local_path);
@@ -3555,7 +3583,7 @@ class CodexDesktopController extends CdpPageClient {
       const attempt = { dispatched: false };
       if (host) host.submission = attempt;
       try {
-        const submission = await this.clickComposerPrimaryButton(ready.submission_kind, threadID, plainKey);
+        const submission = await this.clickComposerPrimaryButton(ready.submission_kind, threadID, plainKey, textDraft);
         attempt.dispatched = true;
         const outcome = submission.submission_kind === "queue"
           ? await this.waitForQueuedMessageSubmission(previousQueueItemIDs, 900, threadID, text)
@@ -4378,28 +4406,30 @@ class CodexDesktopController extends CdpPageClient {
     })()`, timeoutMs, 100);
   }
 
-  async clickRootMenuTrigger(kind, script) {
-    if (process.platform !== "darwin" || await this.evaluate("document.hidden") !== true) {
+  async clickComposerTarget(kind, script, draftFingerprint = "") {
+    const draft = this.hostConnection && CLIENT_DRAFT_ID.test(draftFingerprint) ? draftFingerprint : "";
+    if (process.platform !== "darwin" || (kind === "draft" && !draft) || await this.evaluate("document.hidden") !== true) {
       await this.clickElement(script);
       return false;
     }
-    if (!["permission", "intelligence"].includes(kind) || this.hiddenRootMenuClickPending) {
-      throw new Error("control_target_stale: root menu click unavailable");
+    if (!["permission", "intelligence", "draft"].includes(kind) || this.hiddenComposerClickPending) {
+      throw new Error("control_target_stale: composer click unavailable");
     }
-    this.hiddenRootMenuClickPending = true;
+    this.hiddenComposerClickPending = true;
     try {
       const host = this.hostConnection, socket = this.ws, page = this.pageTarget;
-      const key = "__prismRootMenuClick_" + crypto.randomUUID();
-      const point = await this.evaluate(hiddenRootMenuClickExpression(kind, key));
-      if (!point) throw new Error("control_target_stale: root menu target unavailable");
+      const key = "__prismComposerClick_" + crypto.randomUUID();
+      const snapshot = validate => this.evaluate(hiddenComposerClickExpression(kind, key, validate, draft, script));
+      const point = await snapshot(false);
+      if (!point) throw new Error("control_target_stale: composer target unavailable");
       if (point.useOrdinaryClick) {
         await this.clickElement(script);
         return false;
       }
-      const current = await this.evaluate(hiddenRootMenuClickExpression(kind, key, true));
+      const current = await snapshot(true);
       if (!current || current.x !== point.x || current.y !== point.y
         || this.hostConnection !== host || this.ws !== socket || this.pageTarget !== page) {
-        throw new Error("control_target_stale: root menu target changed");
+        throw new Error("control_target_stale: composer target changed");
       }
       // Use the guarded transport; never replay a dispatched press on failure.
       for (const type of ["mousePressed", "mouseReleased"]) {
@@ -4407,25 +4437,25 @@ class CodexDesktopController extends CdpPageClient {
       }
       return true;
     } finally {
-      this.hiddenRootMenuClickPending = false;
+      this.hiddenComposerClickPending = false;
     }
   }
 
-  async openPermissionMenu() {
+  async openPermissionMenu(draftFingerprint = "") {
     await this.ensureReady();
     await this.closeVisibleMenus();
     const script = `(() => ${visibleDesktopElementExpression('[data-composer-navigation-target="permissions"]')})()`;
-    await this.clickRootMenuTrigger("permission", script);
+    await this.clickComposerTarget("permission", script, draftFingerprint);
     await this.waitFor(`(${visiblePermissionMenuRowsExpression()}).length > 0`, DEFAULT_ACTION_TIMEOUT_MS);
   }
 
-  async openIntelligenceMenu() {
+  async openIntelligenceMenu(draftFingerprint = "") {
     await this.ensureReady();
     const script = `(() => ${intelligenceTriggerElementExpression()})()`;
     let lastError = null;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       await this.closeVisibleMenus();
-      const dispatchedHiddenClick = await this.clickRootMenuTrigger("intelligence", script);
+      const dispatchedHiddenClick = await this.clickComposerTarget("intelligence", script, draftFingerprint);
       try {
         await this.waitFor(`(() => {
           const trigger = ${intelligenceTriggerElementExpression()};
@@ -4508,8 +4538,8 @@ class CodexDesktopController extends CdpPageClient {
   // user-initiated menu session discovers the roots and their native rows
   // together. Each child read deliberately reopens the root menu: this keeps
   // the result independent of Radix hover and focus behaviour.
-  async listIntelligenceMenuGroups() {
-    await this.openIntelligenceMenu();
+  async listIntelligenceMenuGroups(draftFingerprint = "") {
+    await this.openIntelligenceMenu(draftFingerprint);
     let controls;
     let flatRows = [];
     let effortRows = [];
@@ -5289,8 +5319,8 @@ class CodexDesktopController extends CdpPageClient {
     }
   }
 
-  async listPermissionOptions(keepOpen = false) {
-    await this.openPermissionMenu();
+  async listPermissionOptions(keepOpen = false, draftFingerprint = "") {
+    await this.openPermissionMenu(draftFingerprint);
     try {
       return await this.evaluate(visiblePermissionMenuRowsExpression());
     } finally {
@@ -5464,7 +5494,7 @@ module.exports = {
   diagnoseCodexMainPage,
   selectCodexMainPageTarget,
   __test: {
-    hiddenRootMenuClickExpression,
+    hiddenRootMenuClickExpression: hiddenComposerClickExpression,
     goalPlanDOMHelpersSource,
     goalComposerSubmitElementExpression,
     conversationHeaderEntryOptionID,

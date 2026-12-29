@@ -4904,8 +4904,10 @@ async function describeCodexMenuSession(threadID = "", owner = null, options = {
     if (ownerKind === "queue_item" && draftID) {
       throw new Error("draft_stale: queue menus are unavailable for a desktop draft");
     }
+    let draftFingerprint = "";
     if (draftID) {
-      await assertActiveMobileDraft(draftID);
+      const { draft } = await assertActiveMobileDraft(draftID);
+      draftFingerprint = draft.client_thread_id;
     } else {
       // Panel can stay on a conversation after the Desktop user has navigated
       // to another thread. A menu read is a user-initiated control action, so
@@ -4934,10 +4936,10 @@ async function describeCodexMenuSession(threadID = "", owner = null, options = {
         return { rows: await controller.describeConversationHeaderMenu(), groups: [] };
       }
       if (controlID === "codex.permission") {
-        return { rows: await controller.listPermissionOptions(), groups: [] };
+        return { rows: await controller.listPermissionOptions(false, draftFingerprint), groups: [] };
       }
       if (controlID === "codex.intelligence") {
-        return { rows: [], groups: await controller.listIntelligenceMenuGroups() };
+        return { rows: [], groups: await controller.listIntelligenceMenuGroups(draftFingerprint) };
       }
       return { rows: await controller.listIntelligenceControlOptions(controlID), groups: [] };
     });

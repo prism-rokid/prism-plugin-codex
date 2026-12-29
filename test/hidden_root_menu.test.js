@@ -12,7 +12,7 @@ function fixture() {
     closest: () => null,
     contains: el => el === target,
   };
-  const root = { ...target, contains: el => el === target };
+  const root = { ...target, contains: el => el === target || el === root };
   const marker = { parentElement: root, getAttribute: () => 'thread-a' };
   const state = { targets: [target], roots: [root], markers: [marker], hit: target };
   const context = vm.createContext({
@@ -90,6 +90,115 @@ function controller(t, platform = 'darwin') {
   c.send = async (method, params) => { c.events.push({ method, ...params }); };
   c.clickElement = async () => { c.events.push('ordinary-click'); };
   return { c, f };
+}
+
+const draftFingerprint = 'client-new-thread:12345678-1234-1234-1234-123456789abc';
+
+function draftController(t, platform = 'darwin') {
+  const result = controller(t, platform);
+  const { c, f } = result;
+  c.hostConnection = {};
+  f.state.markers = [];
+  const props = {
+    browserConversationId: draftFingerprint,
+    onPendingThreadCreated() {},
+    onLocalConversationCreated() {},
+  };
+  const composer = { ...f.target, __reactFiber$draft: { memoizedProps: props } };
+  f.state.composers = [composer];
+  f.root.contains = el => el === f.target || el === f.state.composers[0] || el === f.root;
+  const querySelectorAll = f.context.document.querySelectorAll;
+  f.context.document.querySelectorAll = selector => selector === '[data-codex-composer="true"], [data-codex-composer]'
+    ? f.state.composers : querySelectorAll(selector);
+  f.context.window.draftClickTarget = f.target;
+  return { ...result, composer, props };
+}
+
+const draftActions = {
+  permission: c => c.openPermissionMenu(draftFingerprint),
+  intelligence: c => c.openIntelligenceMenu(draftFingerprint),
+  composer: c => c.clickComposerOrQueueElement('window.draftClickTarget', '', draftFingerprint),
+};
+
+for (const [name, action] of Object.entries(draftActions)) {
+  test(`anonymous draft ${name} uses two guarded snapshots and native press/release`, async t => {
+    const { c, f } = draftController(t);
+    const evaluate = c.evaluate;
+    let snapshots = 0;
+    c.evaluate = async source => {
+      if (source.includes('const previous = window[key]')) snapshots += 1;
+      return evaluate(source);
+    };
+    await action(c);
+    assert.equal(snapshots, 2);
+    assert.deepEqual(c.events.map(e => e.type), ['mousePressed', 'mouseReleased']);
+    assert.ok(c.events.every(e => e.method === 'Input.dispatchMouseEvent' && e.x === 40 && e.y === 35));
+  });
+}
+
+for (const [name, change] of Object.entries({
+  fingerprintChanged: f => { f.props.browserConversationId = 'client-new-thread:87654321-1234-1234-1234-123456789abc'; },
+  composerReplaced: f => { f.f.state.composers = [{ ...f.composer }]; },
+  formalThreadAppeared: f => { f.f.state.markers = [f.f.marker]; },
+  rootReplaced: f => { f.f.state.roots = [{ ...f.f.root }]; },
+  obscured: f => { f.f.state.hit = {}; },
+})) {
+  for (const action of ['permission', 'composer']) test(`anonymous draft ${action} refuses stale ${name} before mouse dispatch`, async t => {
+    const f = draftController(t);
+    const evaluate = f.c.evaluate;
+    f.c.evaluate = async source => {
+      if (source.includes('const previous = window[key]') && source.includes('if (true)')) change(f);
+      return evaluate(source);
+    };
+    await assert.rejects(draftActions[action](f.c), /control_target_stale/);
+    assert.deepEqual(f.c.events, []);
+  });
+}
+
+for (const [name, change] of Object.entries({
+  fingerprintMismatch: f => { f.props.browserConversationId = 'client-new-thread:87654321-1234-1234-1234-123456789abc'; },
+  composerOutsideRoot: f => { f.f.root.contains = el => el === f.f.target; },
+  formalThread: f => { f.f.state.markers = [f.f.marker]; },
+})) {
+  test(`anonymous draft refuses initial ${name}`, async t => {
+    const f = draftController(t);
+    change(f);
+    await assert.rejects(f.c.openPermissionMenu(draftFingerprint), /control_target_stale/);
+    assert.deepEqual(f.c.events, []);
+  });
+}
+
+test('foreground anonymous draft preserves ordinary clicks', async t => {
+  const { c, f } = draftController(t);
+  f.context.document.hidden = false;
+  await c.openPermissionMenu(draftFingerprint);
+  await c.clickComposerOrQueueElement('window.draftClickTarget', '', draftFingerprint);
+  assert.deepEqual(c.events, ['ordinary-click', 'ordinary-click']);
+});
+
+test('anonymous draft dispatched press failure is never replayed', async t => {
+  const { c } = draftController(t);
+  c.send = async (method, params) => { c.events.push(params.type); throw new Error('connection closed'); };
+  await assert.rejects(c.openIntelligenceMenu(draftFingerprint), /connection closed/);
+  assert.deepEqual(c.events, ['mousePressed']);
+});
+
+for (const fingerprint of ['', 'client-new-thread:invalid']) {
+  test(`anonymous draft without a valid fingerprint preserves ordinary clicks (${fingerprint || 'missing'})`, async t => {
+    const { c } = draftController(t);
+    await c.openPermissionMenu(fingerprint);
+    await c.clickComposerOrQueueElement('window.draftClickTarget', '', fingerprint);
+    assert.deepEqual(c.events, ['ordinary-click', 'ordinary-click']);
+  });
+}
+
+for (const platform of ['win32', 'linux']) {
+  test(`anonymous draft ${platform} preserves ordinary clicks`, async t => {
+    const { c } = draftController(t, platform);
+    await c.openIntelligenceMenu(draftFingerprint);
+    await c.clickComposerOrQueueElement('window.draftClickTarget', '', draftFingerprint);
+    assert.deepEqual(c.events, ['ordinary-click', 'ordinary-click']);
+  });
 }
 
 for (const method of ['openPermissionMenu', 'openIntelligenceMenu']) {

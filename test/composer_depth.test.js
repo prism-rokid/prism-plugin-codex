@@ -264,11 +264,55 @@ test('macOS observed idle text-send is ready and keeps the existing click route 
     const f = macIdleFixture();
     f.document.hidden = hidden;
     f.controller.send = () => assert.fail('idle-send recognition must not introduce a native dispatch path');
-    f.controller.clickRootMenuTrigger = () => assert.fail('send must not use the root-menu shortcut');
+    f.controller.clickComposerTarget = () => assert.fail('unbound send must not use the draft shortcut');
     assert.equal((await f.controller.waitForComposerSendReady(100)).submission_kind, 'send');
     await f.controller.clickComposerPrimaryButton('send');
     assert.equal(f.getClicked(), f.primary);
   }
+});
+
+for (const lostReceipt of [false, true]) test(`hidden macOS first text send pins the draft and never replays, lostReceipt=${lostReceipt}`, async t => {
+  usePlatform(t, 'darwin');
+  const { controller, document, primary, getClicked } = macIdleFixture();
+  const root = document.querySelectorAll('[data-codex-composer-root]')[0];
+  const draftFingerprint = 'client-new-thread:12345678-1234-1234-1234-123456789abc';
+  root.__reactFiber$draft = { memoizedProps: {
+    browserConversationId: draftFingerprint, onPendingThreadCreated() {}, onLocalConversationCreated() {},
+  } };
+  const editor = { ...root, focus() {} };
+  const query = root.querySelectorAll;
+  root.querySelectorAll = selector => selector.startsWith('textarea,') ? [editor] : query(selector);
+  root.contains = el => el === root || el === editor || el === primary;
+  for (const [i, el] of [root, editor, primary].entries()) {
+    el.isConnected = true;
+    el.closest = () => null;
+    el.getBoundingClientRect = () => ({ left: i * 20, top: 0, width: 20, height: 20 });
+    if (el !== root) el.contains = node => node === el;
+  }
+  const all = document.querySelectorAll;
+  document.querySelectorAll = selector => selector === '[data-above-composer-conversation-id]' ? [] : all(selector);
+  Object.assign(document, { hidden: true, visibilityState: 'hidden', elementFromPoint: x => x === 30 ? editor : primary });
+  const context = vm.createContext({ document, location: { href: 'app://draft' }, window: { innerWidth: 640, innerHeight: 480 } });
+  controller.evaluate = async source => vm.runInContext(source, context);
+  const events = [];
+  controller.hostConnection = { client: { send: async (method, params) => {
+    assert.equal(method, 'Input.dispatchMouseEvent');
+    events.push([params.type, params.x]);
+    if (lostReceipt && params.x === 50 && params.type === 'mouseReleased') throw new Error('connection lost');
+  } } };
+  let text = '';
+  controller.currentThreadRuntimeState = async () => ({
+    client_thread_id: draftFingerprint, composer_available: true, composer_text: text, composer_has_attachments: false,
+  });
+  controller.insertText = async value => { text = value; };
+  controller.waitForComposerSubmission = async () => ({ outcome: 'sent' });
+  const pending = controller.sendMessage({ draftFingerprint, text: '首条消息' });
+  if (lostReceipt) await assert.rejects(pending, { code: 'delivery_indeterminate' });
+  else assert.equal((await pending).outcome, 'sent');
+  assert.equal(text, '首条消息');
+  assert.equal(controller.hostConnection.submission, undefined);
+  assert.equal(getClicked(), undefined);
+  assert.deepEqual(events, [['mousePressed', 30], ['mouseReleased', 30], ['mousePressed', 50], ['mouseReleased', 50]]);
 });
 
 for (const platform of ['win32', 'linux']) {

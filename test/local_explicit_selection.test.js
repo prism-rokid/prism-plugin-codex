@@ -32,6 +32,7 @@ function fixture(options = {}) {
   const draftOptions = options.anonymousDraft;
   let foreground = options.foreground ?? (draftOptions ? "" : SOURCE);
   const clicks = [];
+  const evaluations = [];
   const element = attrs => ({
     getClientRects: () => [1], closest: () => null,
     getBoundingClientRect: () => ({ width: 100, height: 20 }),
@@ -100,9 +101,12 @@ function fixture(options = {}) {
   controller.ensureReady = async () => {};
   controller.currentThreadId = async () => options.snapshot ?? foreground;
   controller.isThreadSelected = async id => foreground === id;
-  controller.evaluate = async expression => vm.runInNewContext(expression, { document, window: {} });
+  controller.evaluate = async expression => {
+    evaluations.push(expression);
+    return vm.runInNewContext(expression, { document, window: {} });
+  };
   controller.openThreadByDeepLink = async () => assert.fail("不应调用系统 deep link");
-  return { controller, clicks };
+  return { controller, clicks, evaluations };
 }
 
 async function rejected(options, code = "desktop_busy", explicitSelection = true) {
@@ -330,4 +334,102 @@ for (const platform of ['linux', 'win32']) test(`${platform} 普通行选择不�
   controller.options.sharedWindowThreadID = () => TARGET;
   assert.equal(await controller.restoreSharedWindowCodexThread(), TARGET);
   assert.equal(clicks.length, 1);
+});
+
+// Regression: a newly created client-alias source can select an older native row.
+for (const alias of [TARGET, `local:${TARGET}`]) {
+  for (const localizedStop of [false, true]) test(`client alias source selects ordinary target ${alias}, running=${localizedStop}`, async () => {
+    const { controller, clicks, evaluations } = fixture({ localizedStop, rows: rows => {
+      rows[1].setAttribute('data-app-action-sidebar-thread-id', alias);
+    } });
+    if (localizedStop) {
+      await assert.rejects(controller.selectThread(TARGET, '', { explicitSelection: true }), { code: 'desktop_busy' });
+      assert.deepEqual(clicks, []);
+    } else {
+      assert.equal((await controller.selectThread(TARGET, '', { explicitSelection: true })).selected, true);
+      assert.deepEqual(clicks, [TARGET]);
+    }
+    assert.equal(evaluations.length, 1);
+  });
+  for (const [name, options, code] of [
+    ['draft', { blocker: 'textarea' }, 'desktop_draft'],
+    ['attachment', { fileDraft: {} }, 'desktop_attachments'],
+    ['remote host', { remote: true }, 'codex_thread_ambiguous'],
+    ['remote kind', { remoteKind: true }, 'codex_thread_ambiguous'],
+    ['different native', { differentNative: true }, 'codex_thread_ambiguous'],
+    ['disabled', { disabled: true }, 'codex_thread_disabled'],
+  ]) test(`ordinary target ${alias} preserves ${name} guard`, async () => {
+    await rejected({ localizedStop: false, ...options, rows: rows => {
+      rows[1].setAttribute('data-app-action-sidebar-thread-id', alias);
+      if (options.remote) rows[1].setAttribute('data-app-action-sidebar-thread-host-id', 'remote');
+      if (options.remoteKind) rows[1].setAttribute('data-app-action-sidebar-thread-kind', 'remote');
+      if (options.differentNative) rows[1].setAttribute('data-sidebar-archive-thread-id', OTHER);
+      if (options.disabled) rows[1].disabled = true;
+    } }, code);
+  });
+}
+
+for (const prefix of ['', 'local:']) for (const localizedStop of [false, true]) {
+  test(`ordinary source to client target, prefix=${prefix}, running=${localizedStop}`, async () => {
+    const { controller, clicks, evaluations } = fixture({ localizedStop, rows: rows => {
+      rows[0].setAttribute('data-app-action-sidebar-thread-id', prefix + SOURCE);
+    } });
+    if (localizedStop) {
+      await assert.rejects(controller.selectThread(TARGET, '', { explicitSelection: true }), { code: 'desktop_busy' });
+      assert.deepEqual(clicks, []);
+    } else {
+      assert.equal((await controller.selectThread(TARGET, '', { explicitSelection: true })).selected, true);
+      assert.deepEqual(clicks, [TARGET]);
+    }
+    assert.equal(evaluations.length, 1);
+  });
+}
+
+test('duplicate ordinary local target rows use existing navigation', async () => {
+  const { controller, clicks } = fixture({ localizedStop: false, rows: (rows, row) => {
+    rows[1].setAttribute('data-app-action-sidebar-thread-id', 'local:' + TARGET);
+    const duplicate = row(TARGET, OTHER);
+    duplicate.setAttribute('data-app-action-sidebar-thread-id', 'local:' + TARGET);
+    duplicate.getClientRects = () => [];
+    rows.push(duplicate);
+  } });
+  assert.equal((await controller.selectThread(TARGET, '', { explicitSelection: true })).selected, true);
+  assert.deepEqual(clicks, [TARGET]);
+});
+
+// The project copy may not have its archive ID yet. Only the fully bound
+// recent row may be clicked, never its hidden sibling.
+function pendingProjectCopy(options = {}) {
+  return { localizedStop: false, rows: (rows, row) => {
+    if (!options.clientSource) rows[0].setAttribute('data-app-action-sidebar-thread-id', 'local:' + SOURCE);
+    const pending = row(options.native ?? null, OTHER, Boolean(options.selected));
+    if (options.remote) pending.setAttribute('data-app-action-sidebar-thread-host-id', 'remote');
+    if (!options.visible) pending.getClientRects = () => [];
+    pending.click = () => assert.fail('an unbound project copy must not be clicked');
+    rows.unshift(pending);
+  } };
+}
+
+for (const clientSource of [true, false]) {
+  test(`verified recent row is selectable with hidden unbound project copy, clientSource=${clientSource}`, async () => {
+    const { controller, clicks } = fixture(pendingProjectCopy({ clientSource }));
+    assert.equal((await controller.selectThread(TARGET, '', { explicitSelection: true })).selected, true);
+    assert.deepEqual(clicks, [TARGET]);
+  });
+  test(`unbound duplicate cannot bypass Stop, clientSource=${clientSource}`, () =>
+    rejected({ ...pendingProjectCopy({ clientSource }), localizedStop: true }));
+}
+for (const options of [{ visible: true }, { remote: true }, { selected: true }, { native: OTHER }, { native: 'unknown' }]) {
+  test(`unverified or conflicting project copy fails closed: ${JSON.stringify(options)}`, () =>
+    rejected(pendingProjectCopy(options), 'codex_thread_ambiguous'));
+}
+
+for (const [name, options, code] of [
+  ['draft', { blocker: 'textarea' }, 'desktop_draft'],
+  ['attachment', { fileDraft: {} }, 'desktop_attachments'],
+  ['approval', { blocker: '[data-codex-approval-surface="true"]' }, 'desktop_busy'],
+]) test(`ordinary source to client target preserves ${name}`, async () => {
+  await rejected({ localizedStop: false, ...options, rows: rows => {
+    rows[0].setAttribute('data-app-action-sidebar-thread-id', 'local:' + SOURCE);
+  } }, code);
 });
