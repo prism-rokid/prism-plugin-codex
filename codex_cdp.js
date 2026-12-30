@@ -4217,8 +4217,8 @@ class CodexDesktopController extends CdpPageClient {
       : `(() => {
         const row = ${rowScript};
         if (!row || row.getAttribute('data-app-action-sidebar-project-collapsed') !== 'true') return null;
-        // Recent macOS project rows also expose aria-expanded on the actions popup.
-        return row.querySelector('button[aria-expanded]${forCreation && process.platform === "darwin" ? ":not([aria-haspopup])" : ""}');
+        // Desktop 26.1218 on macOS and Windows also exposes aria-expanded on the actions popup.
+        return row.querySelector('button[aria-expanded]${forCreation && (process.platform === "darwin" || process.platform === "win32") ? ":not([aria-haspopup])" : ""}');
       })()`;
     const needsExpand = await this.evaluate(visibleElementScript(expandScript)).catch(() => false);
     if (forSelection && !needsExpand && await this.evaluate(`(() => {
@@ -4547,9 +4547,9 @@ class CodexDesktopController extends CdpPageClient {
           const exact = hasExactProject(props);
           projectMatched ||= exact;
           startActionMatched ||= props.canStartNewThread === true && typeof props.onStartNewThread === 'function';
-          // Desktop 26.1218 on macOS replaced the boolean with a nullable
+          // Desktop 26.1218 on macOS and Windows replaced the boolean with a nullable
           // reason. Match the exact project's own label, never a translation.
-          if (${process.platform === "darwin"} && exact && typeof props.onStartNewThread === 'function'
+          if (${process.platform === "darwin" || process.platform === "win32"} && exact && typeof props.onStartNewThread === 'function'
             && !Object.hasOwn(props, 'canStartNewThread') && props.newThreadDisabledReason === null
             && typeof props.newThreadLabel === 'string' && props.newThreadLabel.trim()
             && props.newThreadLabel === element.getAttribute('aria-label')) return true;

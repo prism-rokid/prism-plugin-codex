@@ -196,11 +196,11 @@ function modernCreationFixture(change = () => {}) {
 }
 
 for (const platform of ['darwin', 'win32', 'linux']) {
-  test(`${platform} only enables the modern project action contract on macOS`, async t => {
+  test(`${platform} enables the modern project action contract only on macOS and Windows`, async t => {
     platformFor(t, platform);
     const f = modernCreationFixture();
     await f.controller.startNewThreadInProject(cwd);
-    assert.equal(f.selected(), platform === 'darwin' ? f.primary : null);
+    assert.equal(f.selected(), ['darwin', 'win32'].includes(platform) ? f.primary : null);
   });
   test(`${platform} retains the legacy project action contract`, async t => {
     platformFor(t, platform);
@@ -233,12 +233,14 @@ for (const [name, change] of Object.entries({
     f.primary.__reactFiber$fixture.return = { memoizedProps: { project: { path: cwd, projectId: id } } };
   },
 })) {
-  test(`macOS modern project creation rejects ${name}`, async t => {
-    platformFor(t, 'darwin');
-    const f = modernCreationFixture(change);
-    await f.controller.startNewThreadInProject(cwd);
-    assert.equal(f.selected(), null);
-  });
+  for (const platform of ['darwin', 'win32']) {
+    test(`${platform} modern project creation rejects ${name}`, async t => {
+      platformFor(t, platform);
+      const f = modernCreationFixture(change);
+      await f.controller.startNewThreadInProject(cwd);
+      assert.equal(f.selected(), null);
+    });
+  }
 }
 
 test('project creation explicitly requests the creation expansion policy', async () => {
@@ -272,7 +274,7 @@ for (const platform of ['darwin', 'win32', 'linux']) {
       platformFor(t, platform);
       const f = expansionFixture();
       const result = await f.controller.ensureProjectExpanded(id, { forCreation });
-      const excludePopup = platform === 'darwin' && forCreation;
+      const excludePopup = ['darwin', 'win32'].includes(platform) && forCreation;
       assert.equal(result.expanded, true);
       assert.equal(result.alreadyExpanded, excludePopup);
       assert.deepEqual(f.clicks, excludePopup ? [] : [f.popup]);
@@ -282,22 +284,24 @@ for (const platform of ['darwin', 'win32', 'linux']) {
   }
 }
 
-test('macOS project creation still expands a real non-popup toggle', async t => {
-  platformFor(t, 'darwin');
-  const f = expansionFixture({ hasToggle: true });
-  const result = await f.controller.ensureProjectExpanded(id, { forCreation: true });
-  assert.deepEqual(f.clicks, [f.toggle]);
-  assert.equal(result.alreadyExpanded, false);
-});
+for (const platform of ['darwin', 'win32']) {
+  test(`${platform} project creation still expands a real non-popup toggle`, async t => {
+    platformFor(t, platform);
+    const f = expansionFixture({ hasToggle: true });
+    const result = await f.controller.ensureProjectExpanded(id, { forCreation: true });
+    assert.deepEqual(f.clicks, [f.toggle]);
+    assert.equal(result.alreadyExpanded, false);
+  });
 
-test('macOS project creation leaves an already expanded row untouched', async t => {
-  platformFor(t, 'darwin');
-  const f = expansionFixture({ collapsed: false, hasToggle: true });
-  const result = await f.controller.ensureProjectExpanded(id, { forCreation: true });
-  assert.equal(result.alreadyExpanded, true);
-  assert.deepEqual(f.selectors, []);
-  assert.deepEqual(f.clicks, []);
-});
+  test(`${platform} project creation leaves an already expanded row untouched`, async t => {
+    platformFor(t, platform);
+    const f = expansionFixture({ collapsed: false, hasToggle: true });
+    const result = await f.controller.ensureProjectExpanded(id, { forCreation: true });
+    assert.equal(result.alreadyExpanded, true);
+    assert.deepEqual(f.selectors, []);
+    assert.deepEqual(f.clicks, []);
+  });
+}
 
 // 用真实的页内表达式验证分组开关。上层分组折叠时，项目行仍在 DOM 中，但宽高都为零。
 function sectionCreationFixture(options = {}) {
