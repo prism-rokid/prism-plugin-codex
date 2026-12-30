@@ -2601,6 +2601,9 @@ function unwrapUserPromptText(text) {
   if (!raw) {
     return "";
   }
+  // Keep the whole context identifiable even if a skill includes examples
+  // of a "My request" heading or an attachment block.
+  if (isBundledWindowsPlanContext(raw)) return raw;
   const normalized = fileMentionsFromText(raw).text
     .replace(/<image[^>]*>/gi, "")
     .replace(/<\/image>/gi, "")
@@ -2816,6 +2819,19 @@ function extractMessageText(payload) {
   return "";
 }
 
+// The Windows Plan command persists a Markdown mention on the request and
+// a separate skill context. Only match the bundled Windows Plan skill.
+function isBundledWindowsPlanPath(value) {
+  return /^[a-z]:\/[^\r\n<>]+\/plugins\/cache\/openai-bundled\/plan\/[^/\r\n]+\/skills\/plan\/SKILL\.md$/i
+    .test(value.replace(/\\+/g, "/"));
+}
+
+function isBundledWindowsPlanContext(text) {
+  if (!text.startsWith("<skill>") || !text.endsWith("</skill>")) return false;
+  const header = /^<skill>\s*<name>plan:plan<\/name>\s*<path>([^<\r\n]+)<\/path>/.exec(text);
+  return Boolean(header && isBundledWindowsPlanPath(header[1]));
+}
+
 function isInternalUserEnvelope(text) {
   const trimmed = String(text || "").trim();
   if (!trimmed) {
@@ -2826,6 +2842,7 @@ function isInternalUserEnvelope(text) {
     (/^<external_codex_apps_open_page\b[^>]*>[\s\S]*<\/external_codex_apps_open_page>$/i.test(trimmed)) ||
     (trimmed.startsWith("<environment_context>") && trimmed.endsWith("</environment_context>")) ||
     (/^<codex_internal_context\b[^>]*>[\s\S]*<\/codex_internal_context>$/i.test(trimmed)) ||
+    isBundledWindowsPlanContext(trimmed) ||
     isTurnAbortedMarker(trimmed)
   ) {
     return true;
@@ -2845,7 +2862,10 @@ function isTurnAbortedMarker(text) {
 
 function visibleUserHistoryText(text) {
   if (isInternalUserEnvelope(text)) return "";
-  return unwrapUserPromptText(text)
+  const raw = unwrapUserPromptText(text);
+  const plan = /^\[\$plan:plan\]\(([^\r\n]*?SKILL\.md)\)(?:\s+|$)/.exec(raw);
+  const body = plan && isBundledWindowsPlanPath(plan[1]) ? raw.slice(plan[0].length) : raw;
+  return body
     .replace(/<environment_context>[\s\S]*?<\/environment_context>/gi, "")
     .replace(/<turn_aborted\b[\s\S]*(?:<\/turn_aborted>)?/gi, "")
     .trim();
@@ -2857,11 +2877,48 @@ function goalObjectiveFromInternalUserEnvelope(text) {
   // rendered in the Desktop body, unlike approval/compaction envelopes which
   // must remain private. Match the stable source attribute, never UI copy.
   const openingTag = raw.match(/^<codex_internal_context\b([^>]*)>/i);
-  if (!openingTag || !/\bsource\s*=\s*(["'])goal\1/i.test(openingTag[1])) {
+  if (!openingTag) return "";
+  if (/\bsource\s*=\s*(["'])user_goal\1/i.test(openingTag[1])) {
+    const body = raw.slice(openingTag[0].length).trim();
+    const quoted = body.match(/^User set the goal:\s*("(?:\\[\s\S]|[^"\\])*")/);
+    if (!quoted) return "";
+    try { return String(JSON.parse(quoted[1])).trim(); } catch { return ""; }
+  }
+  if (!/\bsource\s*=\s*(["'])goal\1/i.test(openingTag[1])) {
     return "";
   }
   const objective = raw.match(/<objective>\s*([\s\S]*?)\s*<\/objective>/i);
   return objective ? objective[1].trim() : "";
+}
+
+function isGoalContinuationHistoryRow(row) {
+  const payload = row && row.payload;
+  if (row?.type !== "response_item" || payload?.type !== "message" || payload.role !== "user") return false;
+  const kinds = payload.internal_chat_message_metadata_passthrough?.content_item_kinds;
+  return Array.isArray(kinds) && kinds.includes("goal.internal_context") &&
+    /^<codex_internal_context\b[^>]*\bsource\s*=\s*(["'])goal\1[^>]*>/i.test(extractMessageText(payload).trim());
+}
+
+// Modern Desktop persists the submitted objective as user_goal followed by a
+// structured goal update. Prefer the native value over parsing display prose;
+// retain the native user message ID so refreshes and restarts keep one turn.
+function nativeGoalObjectivesByUserRow(rows, threadID) {
+  const objectives = new Map();
+  let pending = null;
+  for (const row of rows) {
+    const payload = row?.payload;
+    if (row?.type === "response_item" && payload?.type === "message" && payload.role === "user") {
+      pending = /^<codex_internal_context\b[^>]*\bsource\s*=\s*(["'])user_goal\1[^>]*>/i.test(extractMessageText(payload).trim()) ? row : null;
+    }
+    if (pending && row?.type === "event_msg" && payload?.type === "thread_goal_updated") {
+      const goal = payload.goal;
+      const owner = firstNonEmpty(payload.threadId, goal?.threadId);
+      const objective = String(goal?.objective || "").trim();
+      if (objective && (!owner || !threadID || owner === threadID)) objectives.set(pending, objective);
+      pending = null;
+    }
+  }
+  return objectives;
 }
 
 function isInternalAssistantNote(text) {
@@ -2956,7 +3013,7 @@ function historyMessagesForDisplay(items) {
 
 const historyTurnRevisionCache = new Map();
 const historyRuntimeNoticeCache = new Map();
-// A goal is active state as well as a native rollout event. Detail snapshots
+// A goal is conversation history as well as active state. Detail snapshots
 // learn it immediately, while a small remote history window can otherwise
 // omit the original goal envelope after a long-running task produces many
 // ordinary turns. Keep only the user-provided objective for a body projection.
@@ -3000,16 +3057,21 @@ function updateHistoryRuntimeNotices(threadID, notices = []) {
 
 function rememberVisibleGoalBody(threadID, goal = {}) {
   if (!isThreadID(threadID)) return;
-  const status = String(goal && goal.status || "").trim().toLowerCase();
   const objective = String(goal && goal.objective || "").trim();
-  if (!["running", "paused"].includes(status) || !objective) {
-    visibleGoalBodyByThread.delete(threadID);
-    return;
-  }
+  // Completion/clearing changes the active control, not the conversation.
+  // A rollout window can omit the native goal user envelope, so this
+  // retained objective may be the only anchor for its final assistant output.
+  if (!objective) return;
   retainRecentCacheEntry(visibleGoalBodyByThread, threadID, {
     objective,
     revision: crypto.createHash("sha256").update(objective).digest("hex").slice(0, 16),
   }, HISTORY_AUX_CACHE_MAX);
+}
+
+function historyBodyFingerprint(file, threadID) {
+  const stat = safeStat(file);
+  const fileFingerprint = stat ? `${stat.size}:${stat.mtimeMs}` : "";
+  return `${fileFingerprint}:${historyRuntimeNotices(threadID).revision}:${visibleGoalBodyByThread.get(threadID)?.revision || ""}`;
 }
 
 function visibleGoalBodyTurn(threadID, objective = "") {
@@ -3039,7 +3101,7 @@ function historyRuntimeNotices(threadID) {
   return historyRuntimeNoticeCache.get(threadID) || { notices: [], revision: 0 };
 }
 
-function historyMessageFromRolloutRow(row, threadID, attachmentHints = null) {
+function historyMessageFromRolloutRow(row, threadID, attachmentHints = null, nativeGoalObjective = "") {
   const payload = row && row.payload;
   if (!payload || typeof payload !== "object" || row.type !== "response_item" || payload.type !== "message") {
     return null;
@@ -3048,9 +3110,12 @@ function historyMessageFromRolloutRow(row, threadID, attachmentHints = null) {
   if (role !== "user" && role !== "assistant") return null;
   if (role === "assistant" && !isDesktopVisibleAssistantMessage(payload)) return null;
   const content = extractMessageText(payload);
-  const goalObjective = role === "user" ? goalObjectiveFromInternalUserEnvelope(content) : "";
+  const goalObjective = role === "user" ? firstNonEmpty(nativeGoalObjective, goalObjectiveFromInternalUserEnvelope(content)) : "";
   const visibleContent = boundedHistoryText(role === "user" ? firstNonEmpty(goalObjective, visibleUserHistoryText(content)) : content);
   const attachments = attachmentsFromContent(payload.content);
+  // A goal can finish with an empty final_answer after a visible answer
+  // and a tool call. Do not let the empty row displace that answer.
+  if (role === "assistant" && !visibleContent && !attachments.length) return null;
   if ((role === "user" && ((!visibleContent && attachments.length === 0) || (isInternalUserEnvelope(content) && !goalObjective))) ||
       (role === "assistant" && isInternalAssistantNote(content))) {
     return null;
@@ -3084,7 +3149,7 @@ function historyMessageFromRolloutRow(row, threadID, attachmentHints = null) {
   return message;
 }
 
-function isInternalUserHistoryRow(row) {
+function isInternalUserHistoryRow(row, nativeGoalObjective = "") {
   const payload = row && row.payload;
   if (!payload || typeof payload !== "object" || row.type !== "response_item" || payload.type !== "message") {
     return false;
@@ -3093,7 +3158,10 @@ function isInternalUserHistoryRow(row) {
     return false;
   }
   const content = extractMessageText(payload);
-  return isInternalUserEnvelope(content) && !goalObjectiveFromInternalUserEnvelope(content);
+  // The skill context belongs to the same request. Splitting the turn here
+  // would discard its assistant reply and leave the Panel request pending.
+  return isInternalUserEnvelope(content) && !isBundledWindowsPlanContext(content)
+    && !nativeGoalObjective && !goalObjectiveFromInternalUserEnvelope(content);
 }
 
 function historyActivityFromRolloutRow(row) {
@@ -3240,6 +3308,7 @@ function taskStateAfterRolloutRow(previous, row) {
 }
 
 function historyTurnStates(rows, threadID) {
+  const nativeGoalObjectives = nativeGoalObjectivesByUserRow(rows, threadID);
   const statesByNativeTurnID = new Map();
   for (const row of rows) {
     const payload = row && row.payload;
@@ -3263,9 +3332,16 @@ function historyTurnStates(rows, threadID) {
   // lifecycle state to its native turn_id before mapping it to a user anchor;
   // otherwise the next turn's start can overwrite the prior completed turn.
   const states = new Map();
+  let goalUserID = "";
   for (const row of rows) {
-    const message = historyMessageFromRolloutRow(row, threadID);
+    if (isGoalContinuationHistoryRow(row) && goalUserID) {
+      const nativeTurnID = firstNonEmpty(row.payload.turn_id, row.payload.internal_chat_message_metadata_passthrough?.turn_id);
+      if (statesByNativeTurnID.has(nativeTurnID)) states.set(goalUserID, statesByNativeTurnID.get(nativeTurnID));
+      continue;
+    }
+    const message = historyMessageFromRolloutRow(row, threadID, null, nativeGoalObjectives.get(row));
     if (message && message.Role === "user") {
+      goalUserID = nativeGoalObjectives.has(row) || goalObjectiveFromInternalUserEnvelope(extractMessageText(row.payload)) ? message.ID : "";
       states.set(message.ID, statesByNativeTurnID.get(message.TurnID) || {
         terminal: true,
         status: "completed",
@@ -3285,8 +3361,10 @@ function latestRecordedTurnLifecycle(file, threadID) {
   if (!file || !isThreadID(threadID)) return null;
   const rows = readRecentRolloutRows(file, 1);
   if (!rows.length) return null;
+  const nativeGoalObjectives = nativeGoalObjectivesByUserRow(rows, threadID);
   const statesByNativeTurnID = new Map();
   let latestUser = null;
+  let latestUserIsGoal = false;
   for (const row of rows) {
     const payload = row && row.payload;
     const nativeTurnID = firstNonEmpty(
@@ -3304,8 +3382,15 @@ function latestRecordedTurnLifecycle(file, threadID) {
       const next = taskStateAfterRolloutRow(previous, row);
       if (next !== previous) statesByNativeTurnID.set(nativeTurnID, next);
     }
-    const message = historyMessageFromRolloutRow(row, threadID);
-    if (message && message.Role === "user") latestUser = message;
+    if (isGoalContinuationHistoryRow(row) && latestUserIsGoal && nativeTurnID) {
+      latestUser = { ...latestUser, TurnID: nativeTurnID };
+      continue;
+    }
+    const message = historyMessageFromRolloutRow(row, threadID, null, nativeGoalObjectives.get(row));
+    if (message && message.Role === "user") {
+      latestUser = message;
+      latestUserIsGoal = nativeGoalObjectives.has(row) || Boolean(goalObjectiveFromInternalUserEnvelope(extractMessageText(row.payload)));
+    }
   }
   if (!latestUser || !latestUser.TurnID) return null;
   const state = statesByNativeTurnID.get(latestUser.TurnID);
@@ -3437,20 +3522,22 @@ function historyProgressMessage(user, entries, terminalState = {}) {
 // user anchor is found.
 function historyTurnsFromTail(file, threadID, limit = HISTORY_BODY_TURN_LIMIT_MAX) {
   const rows = readRecentRolloutRows(file, limit);
+  const nativeGoalObjectives = nativeGoalObjectivesByUserRow(rows, threadID);
   const internalSummaryRows = internalCompactionSummaryIndexes(rows);
   const entries = [];
   const positions = new Map();
   const toolTitles = new Map();
   for (const [rowIndex, row] of rows.entries()) {
     if (internalSummaryRows.has(rowIndex)) continue;
-    if (isInternalUserHistoryRow(row)) {
+    if (isGoalContinuationHistoryRow(row)) continue;
+    if (isInternalUserHistoryRow(row, nativeGoalObjectives.get(row))) {
       // An internal user envelope starts a synthetic Codex-only exchange. It
       // also delimits the previous visible turn so its approval response is
       // not accidentally appended as the user's assistant reply.
       entries.push({ kind: "internal_boundary" });
       continue;
     }
-    const message = historyMessageFromRolloutRow(row, threadID);
+    const message = historyMessageFromRolloutRow(row, threadID, null, nativeGoalObjectives.get(row));
     if (message && message.ID) {
       const existing = positions.get(message.ID);
       if (existing === undefined) {
@@ -3561,11 +3648,7 @@ async function* readHistoryStream(session, request = {}, signal) {
   // body turn without changing Desktop selection.
   const foregroundRuntime = await currentDesktopRuntimeSnapshot();
   rememberVisibleGoalBodyFromForegroundRuntime(threadID, foregroundRuntime);
-  const historyFingerprint = () => {
-    const stat = safeStat(file);
-    const fileFingerprint = stat ? `${stat.size}:${stat.mtimeMs}` : "";
-    return `${fileFingerprint}:${historyRuntimeNotices(threadID).revision}`;
-  };
+  const historyFingerprint = () => historyBodyFingerprint(file, threadID);
   const observedFingerprint = historyFingerprint();
   const turns = historyTurnsFromTail(file, threadID, limit);
   const parsedAt = Date.now();
@@ -3633,6 +3716,7 @@ async function loadVisibleHistory(threadID, limit = HISTORY_PAGE_LIMIT_MAX) {
     ...readRolloutContextMetadata(file),
   };
   const rows = readRolloutTailItems(file);
+  const nativeGoalObjectives = nativeGoalObjectivesByUserRow(rows, threadID);
   const internalSummaryRows = internalCompactionSummaryIndexes(rows);
   const ordered = [];
   const byID = new Map();
@@ -3650,11 +3734,11 @@ async function loadVisibleHistory(threadID, limit = HISTORY_PAGE_LIMIT_MAX) {
       continue;
     }
     const extractedContent = extractMessageText(payload);
-    const goalObjective = role === "user" ? goalObjectiveFromInternalUserEnvelope(extractedContent) : "";
+    const goalObjective = role === "user" ? firstNonEmpty(nativeGoalObjectives.get(row), goalObjectiveFromInternalUserEnvelope(extractedContent)) : "";
     const content = role === "user" ? firstNonEmpty(goalObjective, visibleUserHistoryText(extractedContent)) : extractedContent;
     const attachments = attachmentsFromContent(payload.content);
     if ((role === "user" && ((isInternalUserEnvelope(extractedContent) && !goalObjective) || (!content && attachments.length === 0))) ||
-        (role === "assistant" && isInternalAssistantNote(extractedContent))) {
+        (role === "assistant" && (isInternalAssistantNote(extractedContent) || (!content && !attachments.length)))) {
       continue;
     }
     const createdAt = asISOString(
@@ -5838,7 +5922,7 @@ async function controlCodexPlanMode(threadID = "", target = null) {
     if (!live || !live.plan_mode || live.plan_mode.available !== true) {
       throw new Error("control_target_stale: plan mode is unavailable");
     }
-    const planMode = await controller.setPlanMode(enabled);
+    const planMode = await controller.setPlanMode(enabled, threadID);
     scheduleDesktopWatchBurst(threadID, "plan.set");
     return {
       ok: true,
@@ -5870,7 +5954,9 @@ async function controlCodexGoal(threadID = "", action = "", target = null) {
     } else {
       throw new Error(`unsupported goal action: ${normalized || "unknown"}`);
     }
-    rememberVisibleGoalBody(threadID, goalDetailFromRuntime({ goal }));
+    rememberVisibleGoalBody(threadID, normalized === "goal.set"
+      ? { ...goalDetailFromRuntime({ goal }), objective: objectiveControlTarget(target) }
+      : goalDetailFromRuntime({ goal }));
     scheduleDesktopWatchBurst(threadID, normalized);
     return {
       ok: true,
@@ -7777,6 +7863,7 @@ module.exports = {
     attachmentNameHintForHistoryMessage,
     goalObjectiveFromInternalUserEnvelope,
     rememberVisibleGoalBody,
+    historyBodyFingerprint,
     rememberVisibleGoalBodyFromForegroundRuntime,
     visibleGoalBodyTurn,
     historyMessageFromRolloutRow,

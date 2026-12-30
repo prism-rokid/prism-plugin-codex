@@ -119,8 +119,16 @@ test('unknown editor or widget structure keeps suggestion-like text protected', 
   }
 });
 
-test('other platforms preserve their existing suggestion-like draft text', () => {
-  for (const platform of ['win32', 'linux']) {
-    assert.equal(readSuggestedDraft({ platform }).composer_text, 'A suggested follow-up');
+test('Windows ignores only the exact inert suggestion, preserving actual drafts and attachments', () => {
+  const win = options => readSuggestedDraft({ platform: 'win32', ...options });
+  assert.equal(win({}).composer_text, '');
+  assert.equal(win({ attachments: true }).composer_has_attachments, true);
+  for (const options of [{ extraText: ' work' }, { extraElement: true }, { extraParagraph: true },
+    { knownEditor: false }, { knownWidget: false }, { value: 'draft' }]) {
+    assert.ok(win(options).composer_text, JSON.stringify(options));
   }
+});
+
+test('other platforms preserve their existing suggestion-like draft text', () => {
+  assert.equal(readSuggestedDraft({ platform: 'linux' }).composer_text, 'A suggested follow-up');
 });

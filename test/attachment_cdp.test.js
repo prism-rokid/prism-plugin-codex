@@ -60,6 +60,13 @@ function fixture(t, options = {}) {
       events.push({ event, files, dataTransfer });
       assert.equal(files[0], diskFiles.at(-1), 'import must retain the exact disk-backed File object');
       if (event === 'pasted-files') assert.equal(dataTransfer.files[0], files[0]);
+      if (options.windowsListener && event === 'pasted-files') {
+        const { files: incoming, dataTransfer: transfer } = files;
+        assert.equal(transfer, dataTransfer);
+        assert.equal(incoming.map(item => item.name)[0], files[0].name);
+        assert.equal(incoming[0], transfer.files[0]);
+        assert.deepEqual(Object.keys(files), ['0']);
+      }
       if (options.handlerError) throw new Error('native handler failure');
       if (!options.noCard) card(options.wrongName || files[0].name);
       if (options.extraCard) card('unrelated-file.txt');
@@ -130,6 +137,17 @@ test('current emitter imports disk-backed files once and preserves display metad
   assert.equal(f.legacyCalls(), 0);
   assert.equal(f.inputs.size, 0);
   assert.equal(expected.length, 1);
+});
+
+test('Windows destructured pasted-files and positional pasted-images accept mixed attachments once', async t => {
+  const f = fixture(t, { windowsListener: true });
+  const previous = await f.attach('附件 100%.txt', 'text/plain');
+  await f.attach('image.png', 'image/png', previous);
+  assert.deepEqual(f.events.map(event => event.event), ['pasted-files', 'pasted-images']);
+  assert.equal(f.events[0].files[0], f.diskFiles[0]);
+  assert.equal(f.events[1].files[0], f.diskFiles[1]);
+  assert.equal(f.legacyCalls(), 0);
+  assert.equal(f.inputs.size, 0);
 });
 
 test('inferred image MIME takes the pasted-images event while retaining its disk-backed File', async t => {

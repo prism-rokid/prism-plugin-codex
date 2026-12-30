@@ -33,6 +33,13 @@ function desktop() {
   }
   const list = fiber({ messages: [], isQueueingEnabled: true });
   const footer = element("footer", null, list);
+  // Windows preflights the real editor before queueing to avoid replacing
+  // an existing local draft or an inline Plan mention.
+  const composer = element("form", null, fiber({}));
+  composer.closest = () => footer;
+  const editor = element("textarea", composer, fiber({}));
+  editor.closest = () => null;
+  editor.value = "";
   const marker = { getAttribute: () => state.thread, parentElement: footer };
   const document = {
     get hidden() { return state.hidden === true; },
@@ -40,6 +47,8 @@ function desktop() {
     querySelectorAll(selector) {
       if (selector === "[data-above-composer-conversation-id]") return [marker];
       if (selector === '[data-thread-scroll-footer="true"]') return [footer];
+      if (selector === "[data-codex-composer-root]") return [composer];
+      if (selector === '[data-codex-composer="true"], [data-codex-composer]') return [];
       throw new Error(selector);
     },
   };
@@ -66,8 +75,15 @@ function desktop() {
     if (!target) throw new Error("CDP target element not found");
     state.clicks.push(target);
   };
-  return { controller, state, footer, add };
+  return { controller, state, footer, add, editor };
 }
+
+test("Windows 追加消息前拒绝覆盖本机输入框中的草稿", { skip: process.platform !== "win32" }, async () => {
+  const { controller, editor } = desktop();
+  editor.value = "unfinished";
+  controller.resetComposer = async () => assert.fail("must not clear a local draft");
+  await assert.rejects(controller.sendMessage({ threadID: A, text: "继续" }), /desktop_draft/);
+});
 
 test("兼容旧段落和新版无段落的队列行，排除排序手柄、菜单和无关按钮", async () => {
   const { controller, add, footer } = desktop();

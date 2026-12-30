@@ -72,7 +72,7 @@ const SHARED_SWITCH_FAILURES = new Set([
 // A suggested follow-up is rendered inside the otherwise empty editor.
 // Only ignore that exact, inert widget when it accounts for ALL text.
 function emptySuggestionExpression(editor) {
-  if (process.platform !== "darwin") return "false";
+  if (process.platform !== "darwin" && process.platform !== "win32") return "false";
   return `((editor) => {
     if (!editor?.matches?.('[data-codex-composer][contenteditable="true"]') || editor.children?.length !== 1) return false;
     const suggestion = editor.querySelector(':scope > p[data-empty-paragraph="true"] > span.ProseMirror-widget[data-cumberbatch][inert][aria-hidden="true"][contenteditable="false"]');
@@ -349,6 +349,71 @@ function projectDataSearchSource() {
   `;
 }
 
+// Windows /plan is a native inline skill mention, not a persistent toggle.
+// Resolve only the editor's committed controller and an exact leading mention.
+function windowsPlanMentionSource(platform = process.platform) {
+  if (platform !== "win32") return "const prismWindowsPlanMention = () => null;";
+  return `
+    const prismWindowsPlanMention = (editor) => {
+      if (!editor) return null;
+      ${committedFiberSource()}
+      const controllers = new Set();
+      for (let element = editor; element; element = element.parentElement) {
+        for (let fiber = committedFiber(element), depth = 0; fiber && depth < 64; fiber = currentFiber(fiber.return), depth++) {
+          const controller = composerOwn(composerOwn(fiber, 'memoizedProps'), 'composerController');
+          if (controller?.view?.dom === editor) controllers.add(controller);
+        }
+      }
+      if (controllers.size !== 1) return null;
+      const controller = [...controllers][0], view = controller.view, doc = view?.state?.doc;
+      if (view.isDestroyed || !doc || doc.type?.name !== 'doc' || doc.childCount !== 1) return null;
+      const paragraph = doc.child(0);
+      if (paragraph.type?.name !== 'paragraph' || paragraph.childCount < 1) return null;
+      const mention = paragraph.child(0), attrs = mention.attrs;
+      if (mention.type?.name !== 'skillMention' || mention.nodeSize !== 1 || attrs?.name !== 'plan:plan'
+        || attrs.displayName !== 'Plan' || typeof attrs.path !== 'string' || !attrs.path.trim()) return null;
+      let suffix = '';
+      for (let index = 1; index < paragraph.childCount; index++) {
+        const node = paragraph.child(index);
+        if (node.type?.name !== 'text' || typeof node.text !== 'string') return null;
+        suffix += node.text;
+      }
+      const mentions = [...editor.querySelectorAll('span[skill-mention-name]')];
+      if (mentions.length !== 1) return null;
+      const domMention = mentions[0];
+      if (domMention.getAttribute('skill-mention-name') !== 'plan:plan'
+        || domMention.getAttribute('skill-mention-display-name') !== 'Plan'
+        || domMention.getAttribute('skill-mention-path') !== attrs.path
+        || domMention.getAttribute('data-appearance') !== 'inline-mention'
+        || domMention.getAttribute('data-prompt-link-label') !== '$plan:plan'
+        || !domMention.querySelector('[contenteditable="false"]')) return null;
+      return { editor, controller, view, doc, mention, domMention, from: 1, to: 2, suffix };
+    };
+  `;
+}
+
+// Plain mode would convert the native skill mention to a text link. Insert
+// only into its empty placeholder and pin the resulting document until submit.
+function beginWindowsPlanSubmission(editor, key, text, path, resolve) {
+  const state = resolve(editor);
+  if (!state || state.mention.attrs.path !== path || state.suffix.trim()) return false;
+  const { view, to, suffix } = state;
+  const body = text ? " " + text : suffix;
+  if (text) view.dispatch(view.state.tr.insertText(body, to, to + suffix.length));
+  const after = resolve(editor);
+  if (!after || after.view !== view || after.mention.attrs.path !== path || after.suffix !== body) return false;
+  const current = () => editor.isConnected && !view.isDestroyed && view.state.doc === after.doc &&
+    after.controller.view === view && resolve(editor)?.doc === after.doc;
+  const restore = () => { clearTimeout(timer); delete window[key]; };
+  const timer = setTimeout(restore, 15000);
+  window[key] = {
+    matches: (candidate, value) => candidate === editor && text === value && current(),
+    ready: current,
+    restore,
+  };
+  return true;
+}
+
 function goalPlanDOMHelpersSource() {
   return `
     const prismVisible = (element) => {
@@ -476,8 +541,9 @@ function goalPlanDOMHelpersSource() {
         .filter((button) => prismHasIcon(button, ${JSON.stringify(PLAN_ICON_PREFIX)}) || prismHasIcon(button, 'M8 3.80762'));
       return candidates.length === 1 ? candidates[0] : null;
     };
+    ${windowsPlanMentionSource()}
     const prismGoalPlanState = () => ({
-      plan_mode: { enabled: Boolean(prismPlanIndicator()), available: Boolean(prismVisible(${visibleDesktopElementExpression('[data-codex-composer-root]')})) },
+      plan_mode: { enabled: Boolean(prismPlanIndicator() || prismWindowsPlanMention(${composerEditableElementExpression()})), available: Boolean(prismVisible(${visibleDesktopElementExpression('[data-codex-composer-root]')})) },
       goal: prismGoalState(),
     });
   `;
@@ -3509,9 +3575,15 @@ class CodexDesktopController extends CdpPageClient {
       const files = [file];
       const dataTransfer = new DataTransfer();
       dataTransfer.items.add(file);
+      // Some Windows pasted-files listeners destructure the first argument.
+      // Keep the same disk-backed File[] for positional listeners as well.
+      const emitter = composerController.eventEmitter;
+      if (typeof emitter?.emit !== 'function' || !file.type.startsWith('image/')) Object.defineProperties(files, {
+        files: { value: files },
+        dataTransfer: { value: dataTransfer },
+      });
       // Current Desktop registers both listeners on its emitter. Follow the
       // native paste split and never replay an emit through a legacy handler.
-      const emitter = composerController.eventEmitter;
       if (typeof emitter?.emit === 'function') {
         ${composerAttachmentStateSource()}
         const prior = prismComposerAttachmentState(${JSON.stringify(previous)});
@@ -3530,11 +3602,6 @@ class CodexDesktopController extends CdpPageClient {
       if (!(handlers instanceof Map) || handlers.size === 0) {
         return { ok: false, reason: 'native_attachment_handler_unavailable' };
       }
-      // Older wrappers accept either File[] or {files, dataTransfer}.
-      Object.defineProperties(files, {
-        files: { value: files },
-        dataTransfer: { value: dataTransfer },
-      });
       let invoked = 0;
       for (const handler of handlers.values()) {
         if (typeof handler !== 'function') continue;
@@ -3600,22 +3667,28 @@ class CodexDesktopController extends CdpPageClient {
       }
     };
     await checkTarget();
-    if (host && threadID) {
+    let planPath = "";
+    if ((host || process.platform === "win32") && threadID) {
       // A target restored by Desktop may already have its own local draft.
       // Never send Select All / Backspace or remove cards from that editor.
       const empty = await this.evaluate(foregroundScopedExpression(`(() => {
         const editor = ${composerEditableElementExpression()};
+        ${windowsPlanMentionSource()}
+        const plan = prismWindowsPlanMention(editor);
+        ${composerAttachmentStateSource()}
+        if (plan) return !plan.suffix.trim() && !prismComposerAttachmentState().present
+          ? { planPath: plan.mention.attrs.path } : false;
         if (!editor || ((editor.value ?? editor.innerText ?? editor.textContent ?? '').trim()
           && !${emptySuggestionExpression("editor")})) return false;
-        ${composerAttachmentStateSource()}
         return !prismComposerAttachmentState().present;
       })()`, threadID));
       if (empty === null) throw new Error("control_target_stale");
-      if (empty !== true) throw managed.failure("desktop_draft");
+      if (process.platform === "win32" && typeof empty?.planPath === "string") planPath = empty.planPath;
+      if (empty !== true && !planPath) throw managed.failure("desktop_draft");
     }
     const textDraft = anonymous ? payload.draftFingerprint : "";
     let attached = [];
-    if (host) await this.focusComposer(threadID, textDraft);
+    if (host || planPath) await this.focusComposer(threadID, textDraft);
     else await this.resetComposer(threadID);
     for (const [index, attachment] of attachments.entries()) {
       const localPath = firstNonEmpty(attachment && attachment.localPath, attachment && attachment.local_path);
@@ -3629,7 +3702,16 @@ class CodexDesktopController extends CdpPageClient {
       await sleep(80);
     }
     let plainKey = "";
-    if (text) {
+    if (planPath) {
+      const key = "prism-plan-" + crypto.randomUUID();
+      const begin = `(() => {
+        ${windowsPlanMentionSource()}
+        return (${beginWindowsPlanSubmission})(${composerEditableElementExpression()}, ${JSON.stringify(key)},
+          ${JSON.stringify(text.replace(/\r\n/g, "\n"))}, ${JSON.stringify(planPath)}, prismWindowsPlanMention);
+      })()`;
+      if (await this.evaluate(foregroundScopedExpression(begin, threadID)) !== true) throw managed.failure("draft_stale");
+      plainKey = key;
+    } else if (text) {
       await checkTarget(attachments.length > 0);
       if (/[\\.*_~\x60\[\]{}()#+!<>|:=-]/.test(text)) {
         const key = "prism-plain-" + crypto.randomUUID();
@@ -3641,7 +3723,7 @@ class CodexDesktopController extends CdpPageClient {
       }
     }
     try {
-      if (text) {
+      if (text && !planPath) {
         await this.insertText(text);
       }
       const ready = await this.waitForComposerSendReady();
@@ -3844,7 +3926,7 @@ class CodexDesktopController extends CdpPageClient {
     }
   }
 
-  async setPlanMode(enabled) {
+  async setPlanMode(enabled, threadID = "") {
     await this.ensureReady();
     const desired = enabled === true;
     const before = await this.goalPlanState();
@@ -3852,6 +3934,43 @@ class CodexDesktopController extends CdpPageClient {
       throw new Error("control_target_stale: plan mode is unavailable in the current desktop composer");
     }
     if (before.plan_mode.enabled === desired) return before.plan_mode;
+    if (process.platform === "win32") {
+      if (!threadID) throw new Error("control_target_stale: Windows plan control requires a thread id");
+      const scoped = expression => foregroundScopedExpression(expression, threadID);
+      await this.assertForegroundThread(threadID);
+      const inline = await this.evaluate(scoped(`(() => {
+        ${windowsPlanMentionSource()}
+        return Boolean(prismWindowsPlanMention(${composerEditableElementExpression()}));
+      })()`));
+      if (!desired && inline) {
+        const removed = await this.evaluate(scoped(`(() => {
+          ${windowsPlanMentionSource()}
+          const state = prismWindowsPlanMention(${composerEditableElementExpression()});
+          if (!state || typeof state.view.dispatch !== 'function') return false;
+          // An otherwise empty paragraph contains only the command placeholder.
+          const end = state.suffix.trim() ? state.to : state.to + state.suffix.length;
+          state.view.dispatch(state.view.state.tr.delete(state.from, end));
+          return true;
+        })()`));
+        if (!removed) throw new Error("control_target_stale: plan mention changed");
+        await this.waitForControl(scoped(`(() => { ${goalPlanDOMHelpersSource()} return !prismGoalPlanState().plan_mode.enabled; })()`), "plan.disable");
+        return (await this.goalPlanState()).plan_mode;
+      }
+      if (desired) {
+        // The slash command owns its resulting mention. Never restore text over
+        // it, and never replace a user's rich draft to insert the command.
+        const clean = await this.evaluate(scoped(`(() => {
+          ${composerDraftContentStateSource()}
+          const state = prismComposerDraftContentState();
+          return state.composer_available && !state.composer_text.trim() && !state.composer_has_attachments;
+        })()`));
+        if (!clean) throw managed.failure("desktop_draft");
+        await this.openSlashCommand(PLAN_ICON_PREFIX, threadID);
+        await this.waitForControl(scoped(`(() => { ${goalPlanDOMHelpersSource()} return prismGoalPlanState().plan_mode.enabled; })()`), "plan.enable");
+        await this.assertForegroundThread(threadID);
+        return (await this.goalPlanState()).plan_mode;
+      }
+    }
     // Once Plan is active, Codex exposes its own persistent Composer toggle.
     // Going through the slash-command list a second time can target the
     // Composer's normal submit action after the menu has unmounted, which is
@@ -5684,6 +5803,8 @@ module.exports = {
   __test: {
     hiddenRootMenuClickExpression: hiddenComposerClickExpression,
     goalPlanDOMHelpersSource,
+    windowsPlanMentionSource,
+    beginWindowsPlanSubmission,
     goalComposerSubmitElementExpression,
     goalEditorSource,
     conversationHeaderEntryOptionID,

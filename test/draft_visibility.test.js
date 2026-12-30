@@ -127,3 +127,50 @@ test("timed first-message receipts match the whole prompt and allow Codex reques
     assert.equal(__test.rolloutContainsVisibilityMarker(file, "context", opts), false);
   });
 });
+
+const planPath = "C:\\Users\\QA\\.codex\\plugins\\cache\\openai-bundled\\plan\\0.45.2\\skills\\plan\\SKILL.md";
+const planPrefix = "[$plan:plan](" + planPath.replace("\\.codex", "\\\\.codex") + ") ";
+const planRequest = "计划验收：两步验证\n不要执行命令";
+const planContext = "<skill>\n<name>plan:plan</name>\n<path>" + planPath + "</path>\n## My request:\nprivate instructions\n</skill>";
+
+test("Windows Plan maps the native link to the submitted prompt and never relays its skill context", () => {
+  const timestamp = "2026-12-30T03:53:00Z";
+  const user = (id, text) => ({ type: "response_item", timestamp, payload: {
+    type: "message", id, role: "user", content: [{ type: "input_text", text }],
+    internal_chat_message_metadata_passthrough: { turn_id: "plan-turn" },
+  } });
+  const query = user("plan-question", planPrefix + planRequest);
+  const internal = user("plan-skill", planContext);
+  const reply = { type: "response_item", timestamp, payload: {
+    id: "plan-reply", type: "message", role: "assistant", phase: "final_answer",
+    content: [{ type: "output_text", text: "计划回复" }],
+  } };
+  assert.equal(__test.historyMessageFromRolloutRow(internal, "test"), null);
+  withRollout([query, internal, reply], file => {
+    const turns = __test.historyTurnsFromTail(file, "test", 1);
+    assert.equal(turns.length, 1);
+    assert.equal(turns[0].turn_id, "plan-question");
+    assert.equal(turns[0].messages[0].Content, planRequest);
+    assert.equal(turns[0].messages.at(-1).Content, "计划回复");
+    assert.doesNotMatch(JSON.stringify(turns), /SKILL\.md|private instructions|plan:plan/);
+    const matches = expected => __test.rolloutContainsVisibilityMarker(file, expected, { sinceMs: Date.parse(timestamp) - 1 });
+    assert.equal(matches(planRequest), true);
+    assert.equal(matches("计划验收"), false);
+    assert.equal(matches("private instructions"), false);
+    assert.equal(matches(planPrefix + planRequest), false);
+  });
+  withRollout([{ type: "event_msg", timestamp, payload: { type: "user_message", message: planPrefix + planRequest } }], file => {
+    assert.equal(__test.rolloutContainsVisibilityMarker(file, planRequest, { sinceMs: Date.parse(timestamp) - 1 }), true);
+  });
+});
+
+test("Windows Plan recognition preserves literal links, lookalike skills and ordinary text", () => {
+  for (const text of [
+    "prefix " + planPrefix + planRequest,
+    "[$plan:plan](https://example.org/SKILL.md) " + planRequest,
+    "[$plan:plan](C:\\project\\plan\\SKILL.md) " + planRequest,
+    planPrefix.replace("plan:plan", "example:plan") + planRequest,
+    planPrefix.replace("openai-bundled", "other") + planRequest,
+    "<skill>\n<name>plan:plan</name>\n<path>C:\\project\\SKILL.md</path>\ntext\n</skill>",
+  ]) assert.equal(__test.visibleUserHistoryText(text), text);
+});
