@@ -5,8 +5,12 @@ on:
     paths:
       - "dot/**"
       - "shared/**"
+      - "test/release_packaging.test.js"
+      - "scripts/release-platforms.mjs"
+      - "scripts/verify-release.mjs"
       - "scripts/stage-release.mjs"
       - "scripts/probe.mjs"
+      - "scripts/smoke-dot-release.mjs"
       - "scripts/create-release-metadata.mjs"
       - ".github/workflows/build-dot.yml"
   workflow_dispatch:
@@ -24,6 +28,8 @@ jobs:
             runner: macos-15
           - target: macos-x64
             runner: macos-15-intel
+          - target: windows-x64
+            runner: windows-2022
     runs-on: ${{ matrix.runner }}
     env:
       PRISM_PLATFORM: ${{ matrix.target }}
@@ -32,8 +38,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22.23.1
+          registry-url: https://registry.npmmirror.com/
           cache: npm
           cache-dependency-path: dot/package-lock.json
+      - run: node --test test/release_packaging.test.js
+      - run: node scripts/verify-release.mjs dot
       - run: npm ci --prefix dot
       - run: npm test --prefix dot
       - run: npm prune --omit=dev --prefix dot
@@ -41,8 +50,18 @@ jobs:
         shell: bash
         run: |
           staged=$(node scripts/stage-release.mjs dot)
-          node scripts/probe.mjs "$staged"
+          # Node returns a drive-letter path on Windows. Use a Git Bash path
+          # for basename and tar, including when the checkout contains spaces.
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            staged=$(cygpath -u "$staged")
+          fi
+          node scripts/smoke-dot-release.mjs "$staged"
           tar -C "$staged" -czf "$PWD/release/$(basename "$staged").tar.gz" .
+          unpacked="$PWD/release/smoke-${PRISM_PLATFORM}"
+          mkdir -p "$unpacked"
+          tar -xzf "$PWD/release/$(basename "$staged").tar.gz" -C "$unpacked"
+          node scripts/smoke-dot-release.mjs "$unpacked"
+          rm -rf "$unpacked"
       - uses: actions/upload-artifact@v4
         with:
           name: dot-release-${{ matrix.target }}

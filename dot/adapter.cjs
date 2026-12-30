@@ -158,6 +158,56 @@ function linkedReply(run, state) {
   return matches.length === 1 ? matches[0] : null;
 }
 
+// Some Windows Dot builds omit all reply links. This is deliberately a bounded
+// transcript/progress proof, not the looser history grouping or send readiness.
+// Any ambiguity seen during a run permanently disables this fallback for it.
+function transcriptReply(run, state, peers) {
+  if (!run.transcriptFallback || run.fallbackBlocked) return null;
+  const anchor = state.messages.find((row) => row.id === run.runID);
+  const latestUser = state.messages.findLast((row) => row.role === "user" && !row.dot);
+  const rows = newRows(state, run.previousIDs, run.runID);
+  if (Date.now() > run.transcriptDeadline || run.superseded || !anchor?.confirmed || !anchor.self || anchor.dot ||
+      anchor.requestID !== run.requestID || digest([anchor.text, anchor.createdAt]) !== run.anchorDigest ||
+      millis(anchor.createdAt) === undefined || latestUser?.id !== run.runID ||
+      peers.some((peer) => peer !== run && !peer.final && !peer.timedOut && !peer.superseded) ||
+      state.handoff?.requestID && !matchesHandoff(run, state.handoff) ||
+      rows.some((row) => row.external || row.taskUpdate || row.replyRoot || row.role === "user" && !row.dot)) {
+    run.fallbackBlocked = true;
+    return null;
+  }
+  // On Windows a native Dot reply can have role "user". The renderer has
+  // verified senderAeonId against the bound Dot ID; never accept our own row.
+  const replies = rows.filter((row) => row.confirmed && row.dot);
+  if (replies.length > 1 || replies.some((row) => row.replyTo || row.requestID || row.self ||
+      (row.role !== "assistant" && row.role !== "user") ||
+      row.truncated || !normalize(row.text) || millis(row.createdAt) === undefined ||
+      millis(row.createdAt) < millis(anchor.createdAt))) {
+    run.fallbackBlocked = true;
+    return null;
+  }
+  if (replies[0]) {
+    if (run.transcriptReplyID && run.transcriptReplyID !== replies[0].id) {
+      run.fallbackBlocked = true;
+      return null;
+    }
+    run.transcriptReplyID = replies[0].id;
+  }
+  if (state.typing) {
+    run.transcriptProgress = true;
+    run.idleReplySignature = undefined;
+    return null;
+  }
+  if (!run.transcriptProgress || state.approvalPending || replies.length !== 1) {
+    run.idleReplySignature = undefined;
+    return null;
+  }
+  const [reply] = replies;
+  const signature = digest([reply.id, reply.text, reply.createdAt, reply.updatedAt]);
+  if (run.idleReplySignature === signature) return reply;
+  run.idleReplySignature = signature;
+  return null;
+}
+
 function canFollowUp(run, state) {
   if (state.typing || state.approvalPending) return false;
   const latestUserMessage = state.messages.findLast((row) => row.role === "user" && !row.dot && !row.external && !row.taskUpdate && !row.replyRoot);
@@ -204,14 +254,21 @@ function createDotAdapter({ backend, PluginAdapterError, ledger, settings = {} }
   function observe(state) {
     const key = scopeKey(state);
     for (const run of runs.values()) {
-      if (run.scopeKey !== key || run.targetID !== state.targetID || run.final || run.timedOut) continue;
+      if (run.scopeKey !== key || run.final || run.timedOut) continue;
+      if (run.targetID !== state.targetID) {
+        run.fallbackBlocked = true;
+        continue;
+      }
+      if (newRows(state, run.previousIDs, run.runID).some((row) => row.confirmed && row.role === "user" &&
+          !row.dot && !row.external && !row.taskUpdate && !row.replyRoot)) run.superseded = true;
       if (matchesHandoff(run, state.handoff) || state.typing && state.messages.findLast((row) => row.self)?.id === run.runID) {
         run.observedProgress = true;
       }
-      const final = linkedReply(run, state);
+      const peers = [...runs.values()].filter((peer) => peer.scopeKey === key && peer.targetID === run.targetID);
+      const final = linkedReply(run, state) || transcriptReply(run, state, peers);
       if (final) run.final = final;
       // The native transcript can show a reply without a request ID. A newer
-      // idle transcript can unblock sending while completion still needs a link.
+      // idle transcript can unblock sending while completion still needs proof.
       if (!run.followUpReady && canFollowUp(run, state)) run.followUpReady = true;
     }
     return state;
@@ -488,6 +545,8 @@ function createDotAdapter({ backend, PluginAdapterError, ledger, settings = {} }
             if (ledger && !ledger.confirm(key, requestID, row.id)) break;
             const receipt = { NativeMessageID: row.id, Accepted: true, Visible: true, Detail: "Confirmed the native Dot message." };
             const run = { runID: row.id, requestID: row.requestID, scopeKey: key, targetID: state.targetID, startedAt: wireDate(row.createdAt) || new Date().toISOString(),
+              transcriptFallback: (settings.platform ?? process.platform) === "win32" && Boolean(row.requestID),
+              transcriptDeadline: submittedAt + waitMs, anchorDigest: digest([row.text, row.createdAt]),
               previousIDs: new Set(initial.messages.map((item) => item.id)), replyStartDeadline: submittedAt + REPLY_START_GRACE_MS, observedProgress: false };
             if (normalize(row.text) !== text) run.escapedDigest = digest(row.text);
             remember(runs, `${key}:${run.runID}`, run);

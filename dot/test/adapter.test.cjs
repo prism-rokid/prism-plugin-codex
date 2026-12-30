@@ -15,7 +15,7 @@ const state = (fields = {}) => ({
   canSend: true, typing: false, messages: [row("baseline", "Earlier message")], approvalPending: false, history: { loaded: true }, ...fields,
 });
 
-function fixture(initial = state(), override = {}) {
+function fixture(initial = state(), override = {}, settings = {}) {
   let current = initial;
   let clicks = 0;
   const backend = {
@@ -35,7 +35,9 @@ function fixture(initial = state(), override = {}) {
     },
     ...override,
   };
-  const adapter = createDotAdapter({ backend, PluginAdapterError, settings: { pollMs: 2, deliveryMs: 15, waitMs: 22 } });
+  // Windows timers commonly round a short sleep up to ~16ms. Leave room for
+  // multiple render observations; production timeout defaults stay unchanged.
+  const adapter = createDotAdapter({ backend, PluginAdapterError, settings: { pollMs: 2, deliveryMs: 1000, waitMs: 250, platform: "darwin", ...settings } });
   return { adapter, backend, session: nativeSession(initial), set: (next) => { current = next; }, clicks: () => clicks, get: () => current };
 }
 
@@ -127,6 +129,214 @@ test("Dot links a handoff by native request ID while preserving the message rece
   assert.equal(completion.Payload.message_id, "native-answer");
 });
 
+function transcriptFixture(platform = "win32", nativeClockOffsetMs = 0) {
+  let count = 0;
+  const f = fixture(state(), { async send(expected, text, markSubmitted, assertReady) {
+    const before = await f.backend.snapshot(expected);
+    assertReady(before);
+    markSubmitted(before);
+    count++;
+    f.set({ ...before, messages: [...before.messages, row(`user-${count}`, text, {
+      requestID: `native-request-${count}`, createdAt: new Date(Date.now() + nativeClockOffsetMs).toISOString(),
+    })] });
+  } }, { platform });
+  return f;
+}
+
+const freshReply = (id = "answer", fields = {}) => reply(id, "Native reply", { createdAt: new Date().toISOString(), ...fields });
+
+test("Windows transcript completion requires observed progress and two stable idle snapshots, for consecutive turns", async (t) => {
+  const f = transcriptFixture();
+  t.after(() => f.adapter.close());
+  for (let turn = 1; turn <= 2; turn++) {
+    const receipt = await f.adapter.send(f.session, { PrismMessageID: `p-${turn}`, Text: `question ${turn}` });
+    f.set({ ...f.get(), typing: true });
+    assert.equal((await f.adapter.readStatus(f.session, receipt.NativeMessageID)).status, "running");
+    f.set({ ...f.get(), typing: false, messages: [...f.get().messages, freshReply(`answer-${turn}`, { role: turn === 1 ? "user" : "assistant" })] });
+    assert.equal((await f.adapter.readStatus(f.session, receipt.NativeMessageID)).status, "unknown");
+    // waitForRun itself supplies the next observation; no live history needed.
+    const completed = await f.adapter.waitForRun(f.session, receipt.NativeMessageID);
+    assert.equal(completed.Type, "run.completed");
+    assert.equal(completed.Payload.message_id, `answer-${turn}`);
+    assert.equal((await f.adapter.readDetail(f.session)).run.status, "completed");
+    const [history] = await yieldAll(f.adapter.readHistoryStream(f.session, { limit: 1 }));
+    assert.equal(history.turn.messages.find((message) => message.Type === "progress").Status, "completed");
+  }
+});
+
+test("Windows waitForRun can observe the entire progress-to-idle transition without history subscriptions", async (t) => {
+  const f = transcriptFixture();
+  t.after(() => f.adapter.close());
+  const receipt = await f.adapter.send(f.session, { PrismMessageID: "wait-only", Text: "hello" });
+  const messages = [...f.get().messages, freshReply()];
+  let reads = 0;
+  f.backend.snapshot = async () => ({ ...f.get(), messages, typing: reads++ === 0 });
+  assert.equal((await f.adapter.waitForRun(f.session, receipt.NativeMessageID)).Type, "run.completed");
+  assert.equal(reads, 3);
+});
+
+test("unlinked Windows completion rejects ambiguity permanently while explicit links remain authoritative", async (t) => {
+  const cases = {
+    "intervening self user": (messages) => [...messages, row("interruption", "another question")],
+    "intervening other user": (messages) => [...messages, row("interruption", "another question", { self: false })],
+    "virtualized anchor": () => [],
+    "wrong target": (messages) => messages,
+    "self user with conflicting Dot flag": (messages) => [...messages, freshReply("self", { role: "user", self: true })],
+    "system row": (messages) => [...messages, freshReply("system", { role: "system" })],
+    "other user": (messages) => [...messages, freshReply("other", { role: "user", dot: false })],
+    "external message": (messages) => [...messages, freshReply("external", { external: true })],
+    "task message": (messages) => [...messages, freshReply("task", { taskUpdate: true })],
+    "thread message": (messages) => [...messages, freshReply("thread", { replyRoot: "root" })],
+    "multiple replies": (messages) => [...messages, freshReply("one"), freshReply("two")],
+    "foreign replyTo": (messages) => [...messages, freshReply("foreign", { replyTo: "elsewhere" })],
+    "foreign requestID": (messages) => [...messages, freshReply("foreign", { requestID: "elsewhere" })],
+    "old delayed reply": (messages) => [...messages, reply("old", "delayed")],
+    "foreign handoff": (messages) => messages,
+  };
+  for (const [name, alter] of Object.entries(cases)) await t.test(name, async (t) => {
+    const f = transcriptFixture();
+    t.after(() => f.adapter.close());
+    const receipt = await f.adapter.send(f.session, { PrismMessageID: name, Text: "hello" });
+    const base = f.get();
+    f.set({ ...base, typing: true });
+    await f.adapter.readStatus(f.session, receipt.NativeMessageID);
+    f.set({ ...base, messages: alter(base.messages),
+      ...(name === "wrong target" ? { targetID: "different-target" } : {}),
+      ...(name === "foreign handoff" ? { handoff: { requestID: "other-request", final: true } } : {}),
+    });
+    assert.notEqual((await f.adapter.readStatus(f.session, receipt.NativeMessageID)).status, "completed");
+    // Restoring a clean-looking transcript cannot erase observed ambiguity.
+    f.set({ ...base, messages: [...base.messages, freshReply()] });
+    await f.adapter.readStatus(f.session, receipt.NativeMessageID);
+    assert.equal((await f.adapter.readStatus(f.session, receipt.NativeMessageID)).status, "unknown");
+    f.set({ ...base, messages: [...base.messages, freshReply("explicit", { replyTo: receipt.NativeMessageID })] });
+    assert.equal((await f.adapter.waitForRun(f.session, receipt.NativeMessageID)).Payload.message_id, "explicit");
+  });
+});
+
+test("unlinked completion excludes missing progress, missing native request IDs, other platforms and unconfirmed rows", async (t) => {
+  for (const mode of ["no progress", "darwin", "linux", "no request ID", "unconfirmed", "truncated", "empty", "missing timestamp"]) await t.test(mode, async (t) => {
+    const f = mode === "no request ID" ? fixture(state(), {}, { platform: "win32" }) :
+      transcriptFixture(["darwin", "linux"].includes(mode) ? mode : "win32");
+    t.after(() => f.adapter.close());
+    const receipt = await f.adapter.send(f.session, { PrismMessageID: mode, Text: "hello" });
+    if (mode !== "no progress") {
+      f.set({ ...f.get(), typing: true });
+      await f.adapter.readStatus(f.session, receipt.NativeMessageID);
+    }
+    const fields = mode === "unconfirmed" ? { confirmed: false } : mode === "truncated" ? { truncated: true } :
+      mode === "empty" ? { text: " " } : mode === "missing timestamp" ? { createdAt: "" } : {};
+    f.set({ ...f.get(), typing: false, messages: [...f.get().messages, freshReply("answer", fields)] });
+    await f.adapter.readStatus(f.session, receipt.NativeMessageID);
+    assert.equal((await f.adapter.readStatus(f.session, receipt.NativeMessageID)).status, "unknown");
+  });
+});
+
+test("a superseded or timed-out Windows run does not permanently block a newer turn", async (t) => {
+  for (const mode of ["superseded", "timed out"]) await t.test(mode, async (t) => {
+    const f = transcriptFixture();
+    t.after(() => f.adapter.close());
+    const first = await f.adapter.send(f.session, { PrismMessageID: "first", Text: "hello" });
+    // No progress for the predecessor, so an idle transcript only allows sending.
+    f.set({ ...f.get(), messages: [...f.get().messages, freshReply("unproven-first")] });
+    if (mode === "timed out") {
+      assert.equal((await f.adapter.waitForRun(f.session, first.NativeMessageID)).Type, "run.wait_timeout");
+      // Without the old anchor, supersession cannot be inferred from row order.
+      f.set({ ...f.get(), messages: [f.get().messages.at(-1)] });
+    }
+    const second = await f.adapter.send(f.session, { PrismMessageID: "second", Text: "follow-up" });
+    f.set({ ...f.get(), typing: true });
+    await f.adapter.readStatus(f.session, second.NativeMessageID);
+    f.set({ ...f.get(), typing: false, messages: [...f.get().messages, freshReply("second-answer")] });
+    assert.equal((await f.adapter.waitForRun(f.session, second.NativeMessageID)).Payload.message_id, "second-answer");
+    assert.equal((await f.adapter.readStatus(f.session, first.NativeMessageID)).status, "unknown");
+  });
+});
+
+test("a virtualized unresolved predecessor still blocks ambiguous Windows transcript completion", async (t) => {
+  const f = transcriptFixture();
+  t.after(() => f.adapter.close());
+  await f.adapter.send(f.session, { PrismMessageID: "first", Text: "hello" });
+  const answer = freshReply("unproven-first");
+  f.set({ ...f.get(), messages: [...f.get().messages, answer] });
+  await f.adapter.readStatus(f.session);
+  f.set({ ...f.get(), messages: [answer] });
+  const second = await f.adapter.send(f.session, { PrismMessageID: "second", Text: "follow-up" });
+  f.set({ ...f.get(), typing: true });
+  await f.adapter.readStatus(f.session, second.NativeMessageID);
+  f.set({ ...f.get(), typing: false, messages: [...f.get().messages, freshReply("ambiguous-reply")] });
+  await f.adapter.readStatus(f.session, second.NativeMessageID);
+  assert.equal((await f.adapter.readStatus(f.session, second.NativeMessageID)).status, "unknown");
+});
+
+test("changed or replaced idle candidates require renewed proof or reject completion", async (t) => {
+  for (const mode of ["text changed", "reply ID replaced"]) await t.test(mode, async (t) => {
+    const f = transcriptFixture();
+    t.after(() => f.adapter.close());
+    const receipt = await f.adapter.send(f.session, { PrismMessageID: mode, Text: "hello" });
+    const base = f.get();
+    f.set({ ...base, typing: true });
+    await f.adapter.readStatus(f.session, receipt.NativeMessageID);
+    const answer = freshReply();
+    f.set({ ...base, messages: [...base.messages, answer] });
+    await f.adapter.readStatus(f.session, receipt.NativeMessageID);
+    f.set({ ...base, messages: [...base.messages, { ...answer, ...(mode === "text changed" ? { text: "edited" } : { id: "replacement" }) }] });
+    assert.equal((await f.adapter.readStatus(f.session, receipt.NativeMessageID)).status, "unknown");
+    assert.equal((await f.adapter.readStatus(f.session, receipt.NativeMessageID)).status, mode === "text changed" ? "completed" : "unknown");
+  });
+});
+
+test("all platforms preserve existing replyTo and handoff links independently of reply requestID", async (t) => {
+  for (const platform of ["darwin", "linux", "win32"]) for (const link of ["replyTo", "handoff"]) await t.test(`${platform} ${link}`, async (t) => {
+    const f = transcriptFixture(platform);
+    t.after(() => f.adapter.close());
+    const receipt = await f.adapter.send(f.session, { PrismMessageID: link, Text: "hello" });
+    const base = f.get();
+    f.set({ ...base, messages: [...base.messages, freshReply("request-only", { requestID: "native-request-1" })] });
+    assert.equal((await f.adapter.readStatus(f.session, receipt.NativeMessageID)).status, "unknown");
+    f.set({ ...base, messages: [...base.messages, freshReply("explicit", {
+      requestID: "different-reply-request", ...(link === "replyTo" ? { replyTo: receipt.NativeMessageID } : {}),
+    })], ...(link === "handoff" ? { handoff: { requestID: "native-request-1", messageID: "explicit", final: true } } : {}) });
+    assert.equal((await f.adapter.waitForRun(f.session, receipt.NativeMessageID)).Payload.message_id, "explicit");
+  });
+});
+
+test("Windows completion compares server timestamps without requiring the local clock to agree", async (t) => {
+  for (const offset of [-60000, 60000]) await t.test(`server clock offset ${offset}`, async (t) => {
+    const f = transcriptFixture("win32", offset);
+    t.after(() => f.adapter.close());
+    const receipt = await f.adapter.send(f.session, { PrismMessageID: "clock-skew", Text: "hello" });
+    const base = f.get();
+    f.set({ ...base, typing: true });
+    await f.adapter.readStatus(f.session, receipt.NativeMessageID);
+    f.set({ ...base, messages: [...base.messages, freshReply("answer", { createdAt: new Date(Date.now() + offset + 10).toISOString() })] });
+    assert.equal((await f.adapter.waitForRun(f.session, receipt.NativeMessageID)).Payload.message_id, "answer");
+  });
+});
+
+test("Windows transcript fallback expires with the existing run wait budget", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const f = transcriptFixture();
+  t.after(() => f.adapter.close());
+  const receipt = await f.adapter.send(f.session, { PrismMessageID: "expired", Text: "hello" });
+  f.set({ ...f.get(), typing: true });
+  await f.adapter.readStatus(f.session, receipt.NativeMessageID);
+  t.mock.timers.tick(251);
+  f.set({ ...f.get(), typing: false, messages: [...f.get().messages, freshReply()] });
+  await f.adapter.readStatus(f.session, receipt.NativeMessageID);
+  assert.equal((await f.adapter.readStatus(f.session, receipt.NativeMessageID)).status, "unknown");
+});
+
+test("a reply in another room cannot complete the bound Windows run", async (t) => {
+  const f = transcriptFixture();
+  t.after(() => f.adapter.close());
+  const receipt = await f.adapter.send(f.session, { PrismMessageID: "wrong-room", Text: "hello" });
+  f.set({ ...f.get(), typing: true });
+  await f.adapter.readStatus(f.session, receipt.NativeMessageID);
+  f.set({ ...f.get(), roomID: "another-room", typing: false, messages: [...f.get().messages, freshReply()] });
+  assert.equal((await f.adapter.readStatus(f.session, receipt.NativeMessageID)).status, "unavailable");
+});
+
 test("a click with lost acknowledgement stays indeterminate and is never retried for the same ID", async () => {
   let clicks = 0;
   const f = fixture(state(), { async send(_scope, _text, markSubmitted) {
@@ -157,7 +367,7 @@ test("send confirmation survives a transient render gap and a replaced history t
         row("fresh-confirmed", "hello", { createdAt: new Date().toISOString() }),
       ] });
     },
-  });
+  }, { pollMs: 20 });
   const receipt = await f.adapter.send(f.session, { PrismMessageID: "refresh-gap", Text: "hello" });
   assert.equal(receipt.NativeMessageID, "fresh-confirmed");
   assert.equal(reads, 2);

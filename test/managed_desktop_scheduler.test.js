@@ -109,6 +109,7 @@ test("Discover returns cooperation metadata while the longer Probe is still runn
   const result = await discovery;
   assert.equal(result.Verified, false);
   assert.equal(result.SessionHints.desktop_host_coordination, host.desktopHostCoordination);
+  assert.equal(result.SessionHints.desktop_host_lock_platform, process.platform);
   assert.equal(probes[0].ctx.signal.aborted, true);
   assert.equal(probes[1].ctx.signal.aborted, false);
   probes[1].gate.resolve({ page: true, reachable: true });
@@ -171,6 +172,21 @@ test("standalone status continues to read the live desktop", async t => {
   s.ensureReady = async () => {};
   s.currentThreadRuntimeState = async () => ({ current_thread_id: session.NativeThreadID, waiting_approval: true });
   assert.equal((await s.adapter.readStatus(session)).status, "waiting_approval");
+});
+
+test("Windows and macOS coordinate UI work before Dot creates its first lease", async t => {
+  if (!["darwin", "win32"].includes(process.platform)) return t.skip("shared desktop platforms");
+  const s = fixture(t);
+  s.shared = false;
+  const sentinel = new Error("test stops before touching the actual desktop");
+  s.ensureReady = async () => { assert.equal(s.locked, true); throw sentinel; };
+  await assert.rejects(s.adapter.controlSession(select), error => error === sentinel);
+  assert.equal(s.locks.length, 1);
+  assert.equal(s.locked, false);
+  s.busy = true;
+  await s.watch();
+  await s.tick(1000);
+  assert.ok(s.locks.some(options => options.skipIfBusy === true));
 });
 
 test("the first Dot handoff can use only the explicitly requested native thread", async t => {

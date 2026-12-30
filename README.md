@@ -8,17 +8,18 @@ the Prism application tree.
 
 ## Dot 开发构建
 
-`dot/` 是独立的 PluginBridge 插件。它与 Codex 分别安装，通过 macOS Hub 共用同一个 ChatGPT 托管窗口和 `shared/desktop-host.cjs`。
+`dot/` 是独立的 PluginBridge 插件。它与 Codex 分别安装，通过支持对应平台的 Hub 共用同一个 ChatGPT 托管窗口和 `shared/desktop-host.cjs`。
 
 ```sh
 npm ci --prefix dot
 npm test --prefix dot
-PRISM_PLATFORM=macos-arm64 node scripts/stage-release.mjs dot
-node scripts/probe.mjs release/dot-0.1.0-macos-arm64
+PRISM_PLATFORM=macos-arm64 node scripts/verify-release.mjs dot
+staged=$(PRISM_PLATFORM=macos-arm64 node scripts/stage-release.mjs dot)
+node scripts/smoke-dot-release.mjs "$staged"
 ```
 
 协议探测可以在未绑定桌面时运行，此时 `available=false`。正式账户联调通过 Hub 绑定共用窗口后进行。
-Build Dot plugin 工作流生成 macOS 安装包与 Dot 的 Registry 元数据。
+Build Dot plugin 工作流生成 macOS ARM64、macOS x64、Windows x64 插件归档及 Dot 的 Registry 元数据。Windows 必须配套已实现共享 ChatGPT 窗口支持的 Hub；详见 [Dot 打包说明](dot/README.md#windows-x64-packaging)。
 
 ## 本地问题分析与贡献
 

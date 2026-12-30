@@ -34,7 +34,7 @@ function fixture(t, prepareDisplayForSend) {
       }
     },
   });
-  const adapter = createDotAdapter({ backend, PluginAdapterError, settings: { pollMs: 1, deliveryMs: 20 } });
+  const adapter = createDotAdapter({ backend, PluginAdapterError, settings: { pollMs: 1, deliveryMs: 1000 } });
   const send = () => adapter.send(nativeSession(state), { PrismMessageID: "p1", Text: "hello" });
   return { state, backend, calls, send };
 }

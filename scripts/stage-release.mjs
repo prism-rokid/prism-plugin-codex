@@ -2,14 +2,12 @@ import { cp, mkdir, readFile, readdir, readlink, rm } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { platformsFor } from "./release-platforms.mjs";
+
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const plugin = process.argv[2] || "codex";
-const supportedPlatforms = {
-  codex: ["macos-arm64", "macos-x64", "windows-x64", "linux-x64"],
-  dot: ["macos-arm64", "macos-x64"],
-};
 const platform = process.env.PRISM_PLATFORM;
-if (!Object.prototype.hasOwnProperty.call(supportedPlatforms, plugin) || !supportedPlatforms[plugin].includes(platform)) {
+if (!platformsFor(plugin).includes(platform)) {
   throw new Error("unsupported plugin or release platform");
 }
 const source = plugin === "dot" ? resolve(root, "dot") : root;

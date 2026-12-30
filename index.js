@@ -6247,6 +6247,7 @@ async function discovery() {
       session_index: SESSION_INDEX,
       mode: "sqlite-thread-index-plus-automation",
       desktop_host_coordination: desktopHostCoordination,
+      desktop_host_lock_platform: process.platform,
     },
     Verified: currentCapability.Available,
     Detail: currentCapability.Available
@@ -7218,6 +7219,12 @@ function enqueueDesktopControlMenuWarm(operation) {
   return run;
 }
 
+// Windows retains its own MSIX and CDP discovery. Serialize UI work with
+// Dot even during the very first bind, before a shared lease exists.
+function usesDesktopHostLock() {
+  return process.platform === "darwin" || process.platform === "win32";
+}
+
 async function runExclusiveDesktopControl(operation, { action = "", controller } = {}) {
   const parent = desktopControlScope.getStore();
   checkDesktopBudget(parent);
@@ -7246,7 +7253,7 @@ async function runExclusiveDesktopControl(operation, { action = "", controller }
         const result = desktopControlScope.run(scope, operation);
         return cancelled ? Promise.race([result, cancelled]) : result;
       };
-      if (!shared && process.platform !== "darwin") return await run();
+      if (!shared && !usesDesktopHostLock()) return await run();
       return await withDesktopHostLock(run, {
         timeoutMs: shared ? Math.max(0, scope.deadline - performance.now()) : HOST_CONTROL_WAIT_MS,
       });
@@ -7330,7 +7337,7 @@ async function pollDesktopWatchOnce() {
         scope => desktopControlScope.run({ ...scope, observing: true, prepared }, capture),
         request.signal), { skipIfBusy: true });
     } else {
-      result = process.platform === "darwin"
+      result = usesDesktopHostLock()
         ? await withDesktopHostLock(capture, { skipIfBusy: true }) : await capture();
     }
     if (!result || request.signal.aborted) return;

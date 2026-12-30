@@ -1,6 +1,9 @@
 import { readFile } from "node:fs/promises";
+import { platformsFor } from "./release-platforms.mjs";
 
-const root = new URL("..", import.meta.url);
+const plugin = process.argv[2] || "codex";
+const platforms = platformsFor(plugin);
+const root = new URL(plugin === "dot" ? "../dot/" : "../", import.meta.url);
 const manifest = await readFile(new URL("pluginbridge-plugin.yaml", root), "utf8");
 const pkg = JSON.parse(await readFile(new URL("package.json", root), "utf8"));
 const field = (name) => manifest.match(new RegExp(`^${name}:\\s*(.+)$`, "m"))?.[1]?.trim().replace(/^(?:"|')|(?:"|')$/g, "");
@@ -13,12 +16,13 @@ const protocol = field("plugin_protocol_version");
 const minHub = field("min_hub_version");
 const command = manifest.match(/^command:\s*(\[[^\r\n]+\])\r?$/m)?.[1];
 const nodeRange = manifest.match(/^runtime_dependencies:\r?\n\s+node:\s*["']([^"']+)["']\r?$/m)?.[1];
-if (!id || !schemaVersion || !version || !icon || !svg || !protocol || !minHub || !command) throw new Error("manifest must define schema, id, version, protocol, minimum Hub version, both icons, and command");
+if (id !== plugin || !schemaVersion || !version || !icon || (plugin === "codex" && !svg) || !protocol || !minHub || !command) throw new Error("manifest must define schema, id, version, protocol, minimum Hub version, required icons, and command");
 if (version !== pkg.version) throw new Error(`manifest version ${version} does not equal package version ${pkg.version}`);
-if (!/^https:\/\/registry\.npmmirror\.com\/@lobehub\/icons-static-avatar\/latest\/files\/avatars\/[a-z0-9-]+\.webp$/.test(icon)) throw new Error("icon_url must be an approved HTTPS Lobe avatar");
-if (!/^https:\/\/registry\.npmmirror\.com\/@lobehub\/icons-static-svg\/latest\/files\/icons\/[a-z0-9-]+\.svg$/.test(svg)) throw new Error("icon_svg_url must be an approved HTTPS Lobe SVG");
+if (plugin === "codex" && !/^https:\/\/registry\.npmmirror\.com\/@lobehub\/icons-static-avatar\/latest\/files\/avatars\/[a-z0-9-]+\.webp$/.test(icon)) throw new Error("icon_url must be an approved HTTPS Lobe avatar");
+if (plugin === "codex" && !/^https:\/\/registry\.npmmirror\.com\/@lobehub\/icons-static-svg\/latest\/files\/icons\/[a-z0-9-]+\.svg$/.test(svg)) throw new Error("icon_svg_url must be an approved HTTPS Lobe SVG");
+if (plugin === "dot" && icon !== "https://rokid-xr.oss-cn-hangzhou.aliyuncs.com/dev/prism/agents-icons/dot.png") throw new Error("Dot must use its official HTTPS icon");
 if (schemaVersion !== "1" || protocol !== "4" || !/^\d+\.\d+\.\d+$/.test(minHub)) throw new Error("manifest must declare schema 1, PluginBridge protocol 4, and a stable minimum Hub version");
 if (!nodeRange || !command.includes("${runtime.node}")) throw new Error("Node plugins must declare the shared Node runtime");
 if (process.env.GITHUB_REF_TYPE === "tag" && process.env.GITHUB_REF_NAME !== `v${version}`) throw new Error("tag, manifest and package versions must agree");
-if (!new Set(["macos-arm64", "macos-x64", "windows-x64", "linux-x64"]).has(process.env.PRISM_PLATFORM || "")) throw new Error("invalid release platform");
+if (!platforms.includes(process.env.PRISM_PLATFORM || "")) throw new Error("invalid release platform");
 console.log(JSON.stringify({ id, schema_version: schemaVersion, version, plugin_protocol_version: protocol, min_hub_version: minHub, platform: process.env.PRISM_PLATFORM }));
