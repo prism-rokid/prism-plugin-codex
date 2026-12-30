@@ -20,7 +20,7 @@ function controllerFor(document) {
   const controller = Object.create(CodexDesktopController.prototype);
   controller.ensureReady = async () => {};
   controller.ensureProjectExpanded = async () => ({ expanded: true });
-  controller.evaluate = source => vm.runInNewContext(source, { document }, { timeout: 500 });
+  controller.evaluate = async source => vm.runInNewContext(source, { document }, { timeout: 500 });
   controller.waitFor = async () => true;
   let selected;
   controller.clickDomElement = async source => { selected = await controller.evaluate(source); };
@@ -190,7 +190,7 @@ function modernCreationFixture(change = () => {}) {
   change(f);
   const document = {
     querySelector: selector => selector === '[data-app-action-sidebar-project-id="opaque-project"]' ? row : null,
-    querySelectorAll: () => [row],
+    querySelectorAll: selector => selector === '[data-app-action-sidebar-project-row]' ? [row] : [],
   };
   return { ...controllerFor(document), ...f };
 }

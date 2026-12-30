@@ -235,6 +235,47 @@ function projectSelectionToggle(projectId, expand) {
   return buttons.length === 1 ? buttons[0] : null;
 }
 
+// A closed shell can retain hidden project rows. Restore only the exact shell and
+// toggle we opened, never a replacement created by a later desktop render.
+function toggleCreationSidebar(key, restore = false) {
+  const valid = (shell, toggle, expanded, controls) => {
+    if (!shell || !toggle || shell.getAttribute('data-app-shell-sidebar-open') !== String(expanded)
+      || shell.getAttribute('data-app-shell-responsive-sidebar') !== 'false'
+      || shell.getAttribute('data-app-shell-page-sidebar') !== String(expanded)
+      || toggle.getAttribute('aria-controls') !== controls || controls !== 'app-shell-sidebar'
+      || toggle.getAttribute('data-app-shell-sidebar-toggle') !== 'true'
+      || toggle.getAttribute('data-app-shell-sidebar-trigger') !== 'true'
+      || toggle.disabled || toggle.getAttribute('aria-disabled') === 'true' || toggle.hasAttribute('aria-haspopup')
+      || toggle.getAttribute('aria-expanded') !== String(expanded)) return false;
+    const rect = toggle.getBoundingClientRect();
+    return Boolean(rect.width && rect.height);
+  };
+  if (restore) {
+    const saved = globalThis[key];
+    delete globalThis[key];
+    if (!saved || !saved.shell.isConnected || !saved.toggle.isConnected || !saved.panel.isConnected
+      || document.getElementById(saved.controls) !== saved.panel
+      || !saved.panel.querySelectorAll('[data-app-action-sidebar-project-row]').length
+      || !valid(saved.shell, saved.toggle, true, saved.controls)) return false;
+    const shells = document.querySelectorAll('[data-app-shell-sidebar-open]');
+    const toggles = document.querySelectorAll('button[data-app-shell-sidebar-toggle]');
+    if (shells.length !== 1 || shells[0] !== saved.shell || toggles.length !== 1 || toggles[0] !== saved.toggle) return false;
+    saved.toggle.click();
+    return true;
+  }
+  const shells = document.querySelectorAll('[data-app-shell-sidebar-open]');
+  const toggles = document.querySelectorAll('button[data-app-shell-sidebar-toggle]');
+  if (shells.length !== 1 || toggles.length !== 1) return false;
+  const shell = shells[0], controls = toggles[0].getAttribute('aria-controls');
+  if (!valid(shell, toggles[0], false, controls)) return false;
+  const panel = document.getElementById(controls);
+  const rect = panel?.getBoundingClientRect();
+  if (!panel || !rect || rect.width !== 0 || rect.height !== 0) return false;
+  globalThis[key] = { shell, toggle: toggles[0], controls, panel };
+  toggles[0].click();
+  return true;
+}
+
 // React props can retain DOM nodes, Window proxies and cyclic Fiber owners.
 // Inspect only own data properties of bounded plain-data containers: never run
 // accessors or walk a host object while resolving an exact project identity.
@@ -4406,7 +4447,54 @@ class CodexDesktopController extends CdpPageClient {
       return this.startNewProjectlessThread();
     }
     await this.ensureReady();
-    const projectId = await this.projectIdForCwd(normalized);
+    return this.withDiscoveredCreationProject(normalized, projectId => this.startNewThreadInResolvedProject(projectId, normalized));
+  }
+
+  async withDiscoveredCreationProject(cwd, create) {
+    const missing = error => String(error?.message || '') === `codex_project_not_visible_for_cwd: ${cwd}`;
+    let initialError = new Error(`codex_project_not_visible_for_cwd: ${cwd}`), projectId;
+    try {
+      projectId = await this.projectIdForCwd(cwd);
+    } catch (error) {
+      if (process.platform !== 'darwin' || !missing(error)) throw error;
+      initialError = error;
+    }
+    if (process.platform !== 'darwin') return create(projectId);
+    const host = this.hostConnection, socket = this.ws, page = this.pageTarget;
+    const key = '__prismCreationSidebar_' + crypto.randomUUID();
+    const samePage = () => host === this.hostConnection && socket === this.ws && page === this.pageTarget;
+    const find = async () => {
+      if (!samePage()) throw new Error('control_target_stale: Codex desktop page changed during project discovery');
+      try {
+        const resolved = await this.projectIdForCwd(cwd);
+        if (!samePage()) throw new Error('control_target_stale: Codex desktop page changed during project discovery');
+        return resolved;
+      }
+      catch (error) { if (!missing(error)) throw error; return ''; }
+    };
+    let restoreNeeded = false;
+    try {
+      if (!samePage()) throw initialError;
+      restoreNeeded = true; // A thrown click can still have opened the sidebar.
+      const changed = await this.evaluate(`(${toggleCreationSidebar.toString()})(${JSON.stringify(key)})`);
+      restoreNeeded = Boolean(changed);
+      if (!samePage()) throw new Error('control_target_stale: Codex desktop page changed during project discovery');
+      if (projectId && !changed) return await create(projectId);
+      // Opening may temporarily unmount retained rows. Always resolve again
+      // after our change; an already-open sidebar also gets a bounded retry.
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        await sleep(100);
+        projectId = await find();
+        if (projectId) return await create(projectId);
+      }
+      throw initialError;
+    } finally {
+      if (restoreNeeded && samePage()) await this.evaluate(`(${toggleCreationSidebar.toString()})(${JSON.stringify(key)}, true)`)
+        .catch(() => console.error('[codex] 未能恢复新建会话侧边栏状态'));
+    }
+  }
+
+  async startNewThreadInResolvedProject(projectId, normalized) {
     const rowScript = `(() => document.querySelector('[data-app-action-sidebar-project-id=${JSON.stringify(projectId)}]'))()`;
     const toggleSection = (restoreHeading = "") => this.evaluate(
       `(${toggleProjectSection.toString()})(${JSON.stringify(projectId)}, ${JSON.stringify(restoreHeading)})`,
