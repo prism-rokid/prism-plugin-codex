@@ -29,6 +29,7 @@ function fixture({ open = false, path = cwd, retained = true } = {}) {
     getBoundingClientRect: () => ({ width: open ? 240 : 0, height: open ? 800 : 0 }),
     querySelectorAll: selector => selector === '[data-app-action-sidebar-project-row]' ? rows : [],
   };
+  shell.contains = node => node === panel || toggles.includes(node);
   const document = { querySelectorAll(selector) {
     if (selector === '[data-app-shell-sidebar-open]') return shells;
     if (selector === 'button[data-app-shell-sidebar-toggle]') return toggles;
@@ -95,7 +96,21 @@ for (const [name, change] of Object.entries({
 for (const [name, change] of Object.entries({
   'the user closes it': f => f.setOpen(false),
   'the shell is replaced': f => { f.shell.isConnected = false; },
-  'the toggle is replaced': f => { f.toggle.isConnected = false; },
+  'the toggle is disconnected without a replacement': f => { f.toggle.isConnected = false; },
+  'a second toggle appears': f => { f.toggles.push({ ...f.toggle }); },
+  'the old toggle is still attached': f => { f.toggles[0] = { ...f.toggle }; },
+  'a replacement is outside the original shell': f => {
+    f.toggles[0] = { ...f.toggle }; f.toggle.isConnected = false;
+    f.shell.contains = node => node === f.panel;
+  },
+  'a replacement controls another panel': f => {
+    f.toggles[0] = { ...f.toggle }; f.toggle.isConnected = false;
+    f.attributes['aria-controls'] = 'another-sidebar';
+  },
+  'a replacement has a popup': f => {
+    f.toggles[0] = { ...f.toggle }; f.toggle.isConnected = false;
+    f.attributes['aria-haspopup'] = 'menu';
+  },
   'the panel is replaced': f => { f.panel.isConnected = false; },
   'a different app replaces project rows': f => { f.rows.length = 0; },
   'the controlled sidebar changes': f => { f.attributes['aria-controls'] = 'another-sidebar'; },
@@ -105,6 +120,28 @@ for (const [name, change] of Object.entries({
   f.controller.startNewThreadInResolvedProject = async () => change(f);
   await f.controller.startNewThreadInProject(cwd);
   assert.deepEqual(f.clicks, ['open']);
+});
+
+test('macOS restores the same sidebar after the draft toolbar remounts', async t => {
+  platformFor(t, 'darwin');
+  const f = fixture();
+  f.controller.startNewThreadInResolvedProject = async () => {
+    f.toggles[0] = { ...f.toggle };
+    f.toggle.isConnected = false;
+    f.toggle.click = () => assert.fail('must not click the detached toolbar');
+  };
+  await f.controller.startNewThreadInProject(cwd);
+  assert.deepEqual(f.clicks, ['open', 'close']);
+  assert.equal(f.open(), false);
+});
+
+test('macOS refuses to open a replacement page after initial lookup', async t => {
+  platformFor(t, 'darwin');
+  const f = fixture();
+  f.controller.projectIdForCwd = async () => { f.controller.pageTarget = {}; return 'old-id'; };
+  await assert.rejects(f.controller.startNewThreadInProject(cwd), /page changed/);
+  assert.deepEqual(f.clicks, []);
+  assert.deepEqual(f.created, []);
 });
 
 test('macOS keeps a visible sidebar untouched', async t => {

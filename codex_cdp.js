@@ -235,8 +235,8 @@ function projectSelectionToggle(projectId, expand) {
   return buttons.length === 1 ? buttons[0] : null;
 }
 
-// A closed shell can retain hidden project rows. Restore only the exact shell and
-// toggle we opened, never a replacement created by a later desktop render.
+// A closed shell can retain hidden project rows. Opening a draft remounts
+// the toolbar button on macOS, but the shell and controlled panel persist.
 function toggleCreationSidebar(key, restore = false) {
   const valid = (shell, toggle, expanded, controls) => {
     if (!shell || !toggle || shell.getAttribute('data-app-shell-sidebar-open') !== String(expanded)
@@ -253,14 +253,17 @@ function toggleCreationSidebar(key, restore = false) {
   if (restore) {
     const saved = globalThis[key];
     delete globalThis[key];
-    if (!saved || !saved.shell.isConnected || !saved.toggle.isConnected || !saved.panel.isConnected
+    if (!saved || !saved.shell.isConnected || !saved.panel.isConnected
       || document.getElementById(saved.controls) !== saved.panel
-      || !saved.panel.querySelectorAll('[data-app-action-sidebar-project-row]').length
-      || !valid(saved.shell, saved.toggle, true, saved.controls)) return false;
+      || !saved.panel.querySelectorAll('[data-app-action-sidebar-project-row]').length) return false;
     const shells = document.querySelectorAll('[data-app-shell-sidebar-open]');
     const toggles = document.querySelectorAll('button[data-app-shell-sidebar-toggle]');
-    if (shells.length !== 1 || shells[0] !== saved.shell || toggles.length !== 1 || toggles[0] !== saved.toggle) return false;
-    saved.toggle.click();
+    if (shells.length !== 1 || shells[0] !== saved.shell || toggles.length !== 1) return false;
+    const toggle = toggles[0];
+    if (!toggle.isConnected || !saved.shell.contains(saved.panel) || !saved.shell.contains(toggle)
+      || (toggle !== saved.toggle && saved.toggle.isConnected)
+      || !valid(saved.shell, toggle, true, saved.controls)) return false;
+    toggle.click();
     return true;
   }
   const shells = document.querySelectorAll('[data-app-shell-sidebar-open]');
@@ -270,7 +273,8 @@ function toggleCreationSidebar(key, restore = false) {
   if (!valid(shell, toggles[0], false, controls)) return false;
   const panel = document.getElementById(controls);
   const rect = panel?.getBoundingClientRect();
-  if (!panel || !rect || rect.width !== 0 || rect.height !== 0) return false;
+  if (!panel || !rect || rect.width !== 0 || rect.height !== 0
+    || !shell.contains(panel) || !shell.contains(toggles[0])) return false;
   globalThis[key] = { shell, toggle: toggles[0], controls, panel };
   toggles[0].click();
   return true;
@@ -4451,6 +4455,8 @@ class CodexDesktopController extends CdpPageClient {
   }
 
   async withDiscoveredCreationProject(cwd, create) {
+    const host = this.hostConnection, socket = this.ws, page = this.pageTarget;
+    const samePage = () => host === this.hostConnection && socket === this.ws && page === this.pageTarget;
     const missing = error => String(error?.message || '') === `codex_project_not_visible_for_cwd: ${cwd}`;
     let initialError = new Error(`codex_project_not_visible_for_cwd: ${cwd}`), projectId;
     try {
@@ -4460,9 +4466,7 @@ class CodexDesktopController extends CdpPageClient {
       initialError = error;
     }
     if (process.platform !== 'darwin') return create(projectId);
-    const host = this.hostConnection, socket = this.ws, page = this.pageTarget;
     const key = '__prismCreationSidebar_' + crypto.randomUUID();
-    const samePage = () => host === this.hostConnection && socket === this.ws && page === this.pageTarget;
     const find = async () => {
       if (!samePage()) throw new Error('control_target_stale: Codex desktop page changed during project discovery');
       try {
@@ -4474,7 +4478,7 @@ class CodexDesktopController extends CdpPageClient {
     };
     let restoreNeeded = false;
     try {
-      if (!samePage()) throw initialError;
+      if (!samePage()) throw new Error('control_target_stale: Codex desktop page changed during project discovery');
       restoreNeeded = true; // A thrown click can still have opened the sidebar.
       const changed = await this.evaluate(`(${toggleCreationSidebar.toString()})(${JSON.stringify(key)})`);
       restoreNeeded = Boolean(changed);
