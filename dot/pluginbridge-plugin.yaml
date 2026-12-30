@@ -3,7 +3,7 @@ schema_version: 1
 display_name: Dot
 description: Connects Prism to the managed ChatGPT Dot window.
 icon_url: https://rokid-xr.oss-cn-hangzhou.aliyuncs.com/dev/prism/agents-icons/dot.png
-version: 0.1.2
+version: 0.1.3
 plugin_protocol_version: "4"
 min_hub_version: 0.1.24
 integration_mode: desktop-automation
