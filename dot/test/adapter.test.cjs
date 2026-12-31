@@ -570,7 +570,7 @@ test("desktop send waits for its submit button without refilling or reserving ea
   const calls = [];
   let preflights = 0;
   let fillResult = { previousDraft: "local draft", writtenDraft: "test\nmessage" };
-  let failPreflight = false;
+  let failPreflight;
   let restoreCalls = 0;
   const lease = { phase: "ready", target_id: "target-1", dot_id: "dot-1", room_id: "room-1", cdp_origin: "http://127.0.0.1:9999" };
   t.mock.method(globalThis, "fetch", async () => ({ ok: true, json: async () => [{ id: "target-1", type: "page", url: "app://-/index.html",
@@ -584,7 +584,7 @@ test("desktop send waits for its submit button without refilling or reserving ea
         if (phase === "inspect" || phase === "inspect_status") return state();
         if (phase === "fill") return fillResult;
         if (phase === "restore_draft") return restoreCalls++ === 0 ? "pending" : "restored";
-        if (phase === "preflight" && failPreflight) return { stage: "draft_mismatch" };
+        if (phase === "preflight" && failPreflight) return failPreflight;
         if (phase === "preflight" && preflights++ === 0) return { stage: "send_button_unavailable" };
         return true;
       }
@@ -597,9 +597,20 @@ test("desktop send waits for its submit button without refilling or reserving ea
   assert.deepEqual(calls, ["inspect_status", "inspect", "ready", "fill", "preflight", "preflight", "reserve", "send", "restore_draft", "restore_draft"]);
 
   calls.length = 0;
-  failPreflight = true;
+  failPreflight = { stage: "draft_mismatch" };
   await assert.rejects(send(), { code: "dot_surface_changed", message: /preflight.+draft_mismatch/u });
   assert.deepEqual(calls, ["inspect_status", "inspect", "ready", "fill", "preflight", "restore_draft"]);
+
+  for (const [reason, suffix] of [["disabled", ", disabled"], ["sensitive renderer text", ""]]) {
+    calls.length = 0;
+    failPreflight = { stage: "send_button_unavailable", reason };
+    await assert.rejects(send(), { code: "dot_surface_changed",
+      message: `[dot:dot_surface_changed] The Dot preflight action could not be verified (send_button_unavailable${suffix}).` });
+    assert.equal(calls.filter(action => action === "fill").length, 1);
+    assert.equal(calls.includes("reserve"), false);
+    assert.equal(calls.includes("send"), false);
+    assert.equal(calls.at(-1), "restore_draft");
+  }
 
   calls.length = 0;
   fillResult = { stage: "draft_attachments" };

@@ -7,6 +7,7 @@ const { randomUUID } = require("node:crypto");
 
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const SEND_ACTIONS = new Set(["fill", "preflight", "send", "attach", "prepare_attachment_input"]);
+const BUTTON_FAILURES = new Set(["missing", "unrecognized", "disabled", "ambiguous"]);
 const SEND_FAILURE_STAGES = new Set(["editor_unavailable", "reply_in_progress", "draft_attachments", "editor_not_focused",
   "insertion_rejected", "draft_mismatch", "send_button_unavailable", "attachments_unavailable", "attachments_changed", "attachment_upload_failed"]);
 
@@ -101,15 +102,19 @@ function createDesktopBackend({ CdpPageClient, PluginAdapterError, readDotWindow
       let state = await pageCall(inspect, scope);
       let activation = "";
       if (!state?.dotID && activate && lease.shared_window && navigateToDot) {
-        const navigate = async () => {
+        // The shell, its toggle and the navigation items can mount on
+        // different frames. A toggle can appear late; never click it twice.
+        let sidebarOpened = false;
+        for (let attempt = 0; attempt <= 18; attempt++) {
+          if (attempt) {
+            await delay(150);
+            state = await pageCall(inspect, scope);
+            if (state?.dotID) break;
+          }
           await assertCurrentLease();
-          return evaluate("activate", navigateToDot(lease.dot_id || ""));
-        };
-        activation = await navigate();
-        if (activation === "sidebar_opening") {
-          await delay(200);
-          state = await pageCall(inspect, scope);
-          if (!state?.dotID) activation = await navigate();
+          activation = await evaluate("activate", navigateToDot(lease.dot_id || "", { allowSidebarOpen: !sidebarOpened }));
+          if (activation === "sidebar_opening") sidebarOpened = true;
+          else if (activation !== "no_dot_entry" && activation !== "dot_entry_unavailable") break;
         }
         if (activation === "dot_entry_clicked") {
           for (let attempt = 0; attempt < 18 && !state?.dotID; attempt++) {
@@ -141,7 +146,8 @@ function createDesktopBackend({ CdpPageClient, PluginAdapterError, readDotWindow
           typeof result?.previousDraft === "string" && typeof result?.writtenDraft === "string" : result === true;
         if (SEND_ACTIONS.has(command) && !succeeded) {
           const stage = SEND_FAILURE_STAGES.has(result?.stage) ? result.stage : "surface_unavailable";
-          const error = fail("dot_surface_changed", `The Dot ${command} action could not be verified (${stage}).`);
+          const reason = stage === "send_button_unavailable" && BUTTON_FAILURES.has(result.reason) ? ", " + result.reason : "";
+          const error = fail("dot_surface_changed", `The Dot ${command} action could not be verified (${stage}${reason}).`);
           error.stage = stage;
           throw error;
         }

@@ -29,6 +29,7 @@ function fixture({
     ...props,
   });
   const button = node({ getAttribute: (name) => name === "aria-label" ? "Send" : null, click: () => { clicked += 1; } });
+  const buttons = [button];
   const editor = node({ innerText: "", ...(textarea && { value: "" }), contains: () => false, select: () => { selected = true; }, focus: () => { document.activeElement = editor; } });
   const transcript = node({ children: [] });
   const owner = { memoizedProps: { roomId: "room-1", room: { id: "room-1", aeon_id: "dot-1" }, thread: { loaded: true, cursors: {} } } };
@@ -38,7 +39,7 @@ function fixture({
       if (selector === "main.thread-pane") return composerInOtherPane ? otherPane : pane;
       return null;
     },
-    querySelectorAll: (selector) => selector === "button" ? [button] :
+    querySelectorAll: (selector) => selector === "button" ? buttons :
       selector.includes("[contenteditable=") ? [editor] : [],
     ...(useNativeComposer && { __reactFiber$fixture: owner }),
   });
@@ -100,7 +101,7 @@ function fixture({
   document.body = { appendChild(element) { transports.set(element.id, element); element.remove = () => transports.delete(element.id); } };
   const context = vm.createContext({ document, setTimeout, clearTimeout, File, atob, Uint8Array });
   return { call: (command, expected, input) => vm.runInContext(expression(command, expected, input), context),
-    clicked: () => clicked, editor, owner, button, insertions, transports };
+    clicked: () => clicked, editor, owner, button, buttons, insertions, transports };
 }
 
 test("Dot replaces a draft only in the bound room and restores it without overwriting newer edits", () => {
@@ -155,6 +156,59 @@ test("a multiline Dot draft is inserted once with literal text and exact soft br
     assert.equal(textarea.editor.value, text);
     assert.equal(textarea.call("preflight", expected, { text }), true);
   }
+});
+
+test("Dot recognizes exact localized send actions with no stable submit marker", () => {
+  const room = { dotID: "dot-1", roomID: "room-1" };
+  const input = { text: "Проверка" };
+  for (const label of ["Отправить", "Отправить сообщение", "Отправить сообщение (Enter)",
+    "  ОТПРАВИТЬ\u00a0сообщение (Enter) ", "发送消息（Enter 键）", "发送消息（Enter）", "傳送訊息 (Enter)",
+    "Send message (Enter)", "Nachricht senden (Eingabetaste)", "Enter キーでメッセージを送信", "إرسال رسالة (Enter)"]) {
+    const f = fixture({ useNativeComposer: true, siblingComposer: true });
+    f.button.getAttribute = key => key === "aria-label" ? label : null;
+    f.buttons.unshift({ ...f.button, getAttribute: () => "Отправить отзыв", click: assert.fail });
+    assert.equal(f.call("fill", room, input).writtenDraft, input.text);
+    assert.equal(f.call("preflight", room, input), true, label);
+    assert.equal(f.clicked(), 0);
+    assert.equal(f.call("send", room, input), true, label);
+    assert.equal(f.clicked(), 1);
+  }
+});
+
+test("Dot rechecks localized actions on submit and rejects other actions or ambiguous controls", () => {
+  const f = fixture();
+  const room = { dotID: "dot-1", roomID: "room-1" };
+  const input = { text: "Проверка" };
+  let label = "Отправить";
+  f.button.getAttribute = key => key === "aria-label" ? label : null;
+  f.call("fill", room, input);
+  assert.equal(f.call("preflight", room, input), true);
+  const blocked = reason => {
+    const result = f.call("send", room, input);
+    assert.equal(result.stage, "send_button_unavailable");
+    assert.equal(result.reason, reason);
+    assert.equal(f.clicked(), 0);
+  };
+  for (label of ["Отправить отзыв", "Отправить снова", "Завершить диктовку и отправить", "Send feedback", ""]) {
+    blocked("unrecognized");
+  }
+  label = "Отправить сообщение (Enter)";
+  f.button.disabled = true;
+  blocked("disabled");
+  f.button.disabled = false;
+  f.buttons.push({ ...f.button, getAttribute: () => null, id: "composer-submit-button" });
+  blocked("ambiguous");
+  f.button.checkVisibility = () => false;
+  assert.equal(f.call("preflight", room, input), true);
+  f.buttons.pop();
+  blocked("missing");
+  f.button.checkVisibility = () => true;
+  f.button.getAttribute = key => key === "aria-disabled" ? "true" : null;
+  f.button.hasAttribute = key => key === "data-composer-submit";
+  blocked("disabled");
+  f.button.getAttribute = () => null;
+  assert.equal(f.call("send", room, input), true);
+  assert.equal(f.clicked(), 1);
 });
 
 test("foreground verification stays scoped and does not read the native transcript store", () => {

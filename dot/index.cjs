@@ -16,7 +16,7 @@ const { windowLeasePath, readWindowLease, navigationExpression, withDesktopHostL
 const { dotNavigation } = require("./navigation.cjs");
 const leasePath = windowLeasePath("dot");
 const readDotWindowLease = (options) => readWindowLease(leasePath, options);
-const navigateToDot = (id) => dotNavigation(id, navigationExpression);
+const navigateToDot = (id, options) => dotNavigation(id, navigationExpression, options);
 const backend = createDesktopBackend({ readDotWindowLease, navigateToDot, withDesktopHostLock,
   CdpPageClient, PluginAdapterError, prepareDisplayForSend });
 const ledger = createDeliveryLedger(path.join(path.dirname(leasePath), "dot-delivery.sqlite"));

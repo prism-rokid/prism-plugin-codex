@@ -1,8 +1,10 @@
 "use strict";
 
+const sendLabels = require("./send-labels.cjs");
+
 // This function runs in the selected ChatGPT renderer. Keep its assumptions
 // local so a changed desktop surface disables Dot without affecting Codex.
-function dotSurface(command, expected = {}, input = {}) {
+function dotSurface(command, expected = {}, input = {}, labels = []) {
   const own = (object, key) => object == null ? undefined : Object.getOwnPropertyDescriptor(object, key)?.value;
   const str = (value) => typeof value === "string" ? value : "";
   const visible = (element) => Boolean(element && (element.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) ?? true) &&
@@ -154,12 +156,16 @@ function dotSurface(command, expected = {}, input = {}) {
   const mainEditor = !visible(composer?.querySelector('[data-action="clear-reply"]')) && editor;
 
   function sendButton() {
-    if (!composer) return null;
-    return unique(query(composer, 'button').filter((button) => {
-      if (button.disabled || button.getAttribute("aria-disabled") === "true") return false;
-      return button.hasAttribute("data-composer-submit") || button.id === "composer-submit-button" ||
-        /^(?:send|send message(?: \(enter\))?|发送|发送消息(?:[（(]Enter[）)])?)$/iu.test(button.getAttribute("aria-label") || "");
-    }));
+    const normalizeLabel = value => str(value).normalize("NFKC").trim().replace(/\s+/gu, " ").toLowerCase();
+    const names = new Set(labels.map(normalizeLabel));
+    const buttons = query(composer, "button");
+    const matches = buttons.filter(button => button.hasAttribute("data-composer-submit") ||
+      button.id === "composer-submit-button" || names.has(normalizeLabel(button.getAttribute("aria-label"))));
+    const enabled = matches.filter(button => !button.disabled && !button.matches?.(":disabled") &&
+      button.getAttribute("aria-disabled") !== "true");
+    if (enabled.length === 1) return { button: enabled[0] };
+    const reason = enabled.length ? "ambiguous" : matches.length ? "disabled" : buttons.length ? "unrecognized" : "missing";
+    return { stage: "send_button_unavailable", reason };
   }
 
   const indicator = list?.querySelector(':scope > .typing-indicator[data-visible="true"][data-dot-typing]');
@@ -336,10 +342,10 @@ function dotSurface(command, expected = {}, input = {}) {
     }
     const matches = input.plainKey ? editor[input.plainKey]?.matches(input.text) : norm(draft) === norm(input.text);
     if (!matches) return { stage: "draft_mismatch" };
-    const button = sendButton();
-    if (!button) return { stage: "send_button_unavailable" };
+    const action = sendButton();
+    if (!action.button) return action;
     if (command === "preflight") return true;
-    button.click();
+    action.button.click();
     return true;
   }
 
@@ -425,7 +431,8 @@ function dotSurface(command, expected = {}, input = {}) {
 }
 
 function expression(command = "inspect", expected = {}, input = {}) {
-  return `(${dotSurface.toString()})(${JSON.stringify(command)}, ${JSON.stringify(expected)}, ${JSON.stringify(input)})`;
+  const labels = command === "preflight" || command === "send" ? sendLabels : [];
+  return `(${dotSurface.toString()})(${JSON.stringify(command)}, ${JSON.stringify(expected)}, ${JSON.stringify(input)}, ${JSON.stringify(labels)})`;
 }
 
 module.exports = { expression };
